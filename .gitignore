@@ -1,0 +1,21 @@
+# Python / virtual environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.egg-info/
+
+# Competition data, experiment logs, and generated submissions
+data/*.csv
+data/*.zip
+runs/
+submissions/
+
+# Environment & IDE
+.env
+.vscode/
+.idea/
+*.log
