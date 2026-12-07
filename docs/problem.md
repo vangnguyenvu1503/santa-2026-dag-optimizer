@@ -25,3 +25,11 @@
   - `id`: Puzzle identifier matching `puzzles.csv`.
   - `program`: Compact JSON array of `["op", i, j, d]` instructions.
   - Baseline sample submission total instructions: `1,490,379` (min `3`, max `2,873`, max cell size `34,477` bytes).
+
+## Competition Rules (Key Constraints)
+- **Team & Account:** Max 5 members/team; mergers allowed until Team Merger Deadline (combined subs <= 100 * days elapsed). Single Kaggle account only; no private sharing outside team.
+- **Submissions:** Max 100/day; up to 2 Final Submissions; ties broken by earlier submission timestamp; no hand-labeling.
+- **Data Security:** Open-source use allowed, but NEVER redistribute raw competition data (`data/` must stay in `.gitignore`).
+- **External Tools/Solvers/LLMs:** Allowed if publicly available free of charge or meeting Reasonableness Standard (commercial software cost <= prize amount, no geo-restrictions).
+- **Winner Requirements:** Must provide reproducible code + environment under **CC BY 4.0** or **Apache 2.0** (commercial tools <= prize cost only require disclosure of name/parameters).
+- **Prizes:** $50,000 total ($12k / $10k / $10k / $8k + $10k Rudolph Prize for longest 1st place from Nov 17, 2026 to Jan 28, 2027 UTC); awards Kaggle points & medals.
