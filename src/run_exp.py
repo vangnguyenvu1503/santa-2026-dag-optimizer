@@ -128,10 +128,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     invalid_records: list[dict[str, str]] = []
     per_puzzle_stats: dict[str, dict[str, Any]] = {}
 
-    for puzzle in selected:
-        pt0 = time.perf_counter()
-        prog = solver.solve(puzzle)
-        solve_ms = (time.perf_counter() - pt0) * 1000.0
+    batch_t0 = time.perf_counter()
+    programs = solver.solve_batch(selected)
+    batch_solve_ms = (time.perf_counter() - batch_t0) * 1000.0
+    if len(programs) != len(selected):
+        raise RuntimeError(
+            f"Solver {solver.name!r} returned {len(programs)} program(s) for {len(selected)} puzzle(s)."
+        )
+    avg_solve_ms = batch_solve_ms / len(selected)
+
+    for puzzle, prog in zip(selected, programs):
         prog_str = serialize_program(prog)
         res = verify_program(puzzle, prog_str)
         max_bytes = max(max_bytes, res.byte_length)
@@ -142,7 +148,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "valid": res.valid,
             "instructions": res.instruction_count,
             "bytes": res.byte_length,
-            "solve_ms": round(solve_ms, 3),
+            "solve_ms": round(avg_solve_ms, 3),
             "error": res.error,
         }
         if res.valid:
