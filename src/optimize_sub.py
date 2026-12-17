@@ -38,6 +38,8 @@ V2_BINARY_NAME = "lns_v2_optimizer.exe" if sys.platform == "win32" else "lns_v2_
 V2_BINARY_PATH = REPO_ROOT / "bin" / V2_BINARY_NAME
 V3_BINARY_NAME = "lns_v3_r3mitm.exe" if sys.platform == "win32" else "lns_v3_r3mitm"
 V3_BINARY_PATH = REPO_ROOT / "bin" / V3_BINARY_NAME
+V4_BINARY_NAME = "lns_v4_deep.exe" if sys.platform == "win32" else "lns_v4_deep"
+V4_BINARY_PATH = REPO_ROOT / "bin" / V4_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -83,8 +85,8 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3"):
-        raise ValueError(f"Unsupported engine {engine!r}; expected 'v1', 'v2', or 'v3'.")
+    if engine not in ("v1", "v2", "v3", "v4"):
+        raise ValueError(f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', or 'v4'.")
     if len(puzzles) != len(programs):
         raise ValueError(
             f"Length mismatch: {len(puzzles)} puzzle(s) vs {len(programs)} program(s)."
@@ -94,26 +96,45 @@ def optimize_programs(
 
     is_v2 = engine == "v2"
     is_v3 = engine == "v3"
-    eff_rounds = rounds if rounds is not None else (3 if is_v3 else (8 if is_v2 else 6))
+    is_v4 = engine == "v4"
+    eff_rounds = rounds if rounds is not None else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6)))
     eff_tpp = (
-        time_per_puzzle if time_per_puzzle is not None else (8.0 if is_v3 else (10.0 if is_v2 else 8.0))
+        time_per_puzzle
+        if time_per_puzzle is not None
+        else (12.0 if is_v4 else (8.0 if is_v3 else (10.0 if is_v2 else 8.0)))
     )
-    eff_beam_w = beam_w if beam_w is not None else (300 if is_v3 else (700 if is_v2 else 500))
-    eff_checkpoints = checkpoints if checkpoints is not None else (20 if is_v2 else 16)
+    eff_beam_w = (
+        beam_w
+        if beam_w is not None
+        else (1400 if is_v4 else (300 if is_v3 else (700 if is_v2 else 500)))
+    )
+    eff_checkpoints = checkpoints if checkpoints is not None else (20 if (is_v2 or is_v4) else 16)
     eff_cluster_limit = (
         cluster_limit
         if cluster_limit is not None
-        else (pair_limit if pair_limit is not None else (24 if is_v2 else 12))
+        else (
+            pair_limit
+            if pair_limit is not None
+            else (28 if is_v4 else (24 if is_v2 else 12))
+        )
     )
     eff_r3_cap = r3_cap if r3_cap is not None else 6000000
 
-    default_bin = V3_BINARY_PATH if is_v3 else (V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH)
+    default_bin = (
+        V4_BINARY_PATH
+        if is_v4
+        else (V3_BINARY_PATH if is_v3 else (V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH))
+    )
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
         src_cpp = (
-            "src/cpp/lns_v3_r3mitm.cpp"
-            if is_v3
-            else ("src/cpp/lns_v2_optimizer.cpp" if is_v2 else "src/cpp/lns_optimizer.cpp")
+            "src/cpp/lns_v4_deep.cpp"
+            if is_v4
+            else (
+                "src/cpp/lns_v3_r3mitm.cpp"
+                if is_v3
+                else ("src/cpp/lns_v2_optimizer.cpp" if is_v2 else "src/cpp/lns_optimizer.cpp")
+            )
         )
         raise FileNotFoundError(
             f"C++ LNS optimizer binary not found at {bin_path}. "
@@ -159,10 +180,10 @@ def optimize_programs(
             str(eff_beam_w),
             "--checkpoints",
             str(eff_checkpoints),
-            "--cluster-limit" if is_v2 else "--pair-limit",
+            "--cluster-limit" if (is_v2 or is_v4) else "--pair-limit",
             str(eff_cluster_limit),
         ]
-        if is_v2 and seed is not None:
+        if (is_v2 or is_v4) and seed is not None:
             cmd.extend(["--seed", str(seed)])
     cmd.extend(extra_args)
 
@@ -231,27 +252,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3"),
+        choices=("v1", "v2", "v3", "v4"),
         default="v2",
-        help="LNS optimizer engine: 'v2' (default), 'v1', or 'v3' (2-branch R3 MITM).",
+        help="LNS optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), or 'v4' (LNS v4 Deep).",
     )
     parser.add_argument(
         "--rounds",
         type=int,
         default=None,
-        help="Maximum LNS rounds per puzzle (default: 8 for v2, 6 for v1, 3 for v3).",
+        help="Maximum LNS rounds per puzzle (default: 8 for v2/v4, 6 for v1, 3 for v3).",
     )
     parser.add_argument(
         "--time-per-puzzle",
         type=float,
         default=None,
-        help="Wall-clock time budget in seconds per puzzle (default: 10.0 for v2, 8.0 for v1/v3).",
+        help="Wall-clock time budget in seconds per puzzle (default: 12.0 for v4, 10.0 for v2, 8.0 for v1/v3).",
     )
     parser.add_argument(
         "--beam-w",
         type=int,
         default=None,
-        help="Backward beam width for repair search (default: 700 for v2, 500 for v1, 300 for v3).",
+        help="Backward beam width for repair search (default: 1400 for v4, 700 for v2, 500 for v1, 300 for v3).",
     )
     parser.add_argument(
         "--r3-cap",
@@ -366,23 +387,34 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     is_v2 = args.engine == "v2"
     is_v3 = args.engine == "v3"
-    eff_rounds = args.rounds if args.rounds is not None else (3 if is_v3 else (8 if is_v2 else 6))
+    is_v4 = args.engine == "v4"
+    eff_rounds = args.rounds if args.rounds is not None else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6)))
     eff_tpp = (
         args.time_per_puzzle
         if args.time_per_puzzle is not None
-        else (8.0 if is_v3 else (10.0 if is_v2 else 8.0))
+        else (12.0 if is_v4 else (8.0 if is_v3 else (10.0 if is_v2 else 8.0)))
     )
-    eff_beam_w = args.beam_w if args.beam_w is not None else (300 if is_v3 else (700 if is_v2 else 500))
-    eff_checkpoints = args.checkpoints if args.checkpoints is not None else (20 if is_v2 else 16)
+    eff_beam_w = (
+        args.beam_w
+        if args.beam_w is not None
+        else (1400 if is_v4 else (300 if is_v3 else (700 if is_v2 else 500)))
+    )
+    eff_checkpoints = args.checkpoints if args.checkpoints is not None else (20 if (is_v2 or is_v4) else 16)
     eff_cluster_limit = (
         args.cluster_limit
         if args.cluster_limit is not None
-        else (args.pair_limit if args.pair_limit is not None else (24 if is_v2 else 12))
+        else (
+            args.pair_limit
+            if args.pair_limit is not None
+            else (28 if is_v4 else (24 if is_v2 else 12))
+        )
     )
     eff_r3_cap = args.r3_cap
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if is_v3:
+    if is_v4:
+        run_id = f"{timestamp}_lns_v4_deep"
+    elif is_v3:
         run_id = f"{timestamp}_lns_v3_r3mitm"
     elif is_v2:
         run_id = f"{timestamp}_lns_v2_opt"
@@ -484,7 +516,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["r3_cap"] = eff_r3_cap
         if args.seed is not None:
             params_dict["seed"] = args.seed
-    elif is_v2:
+    elif is_v2 or is_v4:
         params_dict["checkpoints"] = eff_checkpoints
         params_dict["cluster_limit"] = eff_cluster_limit
         if args.seed is not None:
@@ -493,7 +525,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["checkpoints"] = eff_checkpoints
         params_dict["pair_limit"] = eff_cluster_limit
 
-    solver_name = "lns_v3_r3mitm" if is_v3 else ("lns_v2_optimizer" if is_v2 else "lns_optimizer")
+    solver_name = (
+        "lns_v4_deep"
+        if is_v4
+        else ("lns_v3_r3mitm" if is_v3 else ("lns_v2_optimizer" if is_v2 else "lns_optimizer"))
+    )
 
     summary: dict[str, Any] = {
         "run_id": run_id,

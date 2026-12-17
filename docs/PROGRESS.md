@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **162,194** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,795 bytes; `sample_submission.csv` = 1,490,379)
-- **Best Kaggle LB:** **162,194** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `162,353` / `163,564` / `167,694` / baseline `388,183`)
-- **Tests:** 118/118 `pytest` passed
+- **Best Local Score:** **162,063** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,795 bytes; `sample_submission.csv` = 1,490,379)
+- **Best Kaggle LB:** **162,063** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `162,194` / `162,353` / `163,564` / `167,694` / baseline `388,183`)
+- **Tests:** 127/127 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -31,6 +31,7 @@
 | 2026-12-17 | `lns_v2_optimizer` (post-opt v2 on v1) | 32,724 | 162,353 | 162,353 | 200/200 practice valid (`-58.4%` vs baseline, **`-197`** additional vs v1 `32,921`, `103/200` improved, `6.19x` LB, `115.8s`) |
 | 2026-12-17 | `cpp_dense_mitm` (C++17 OpenMP) | 34,218 | - | - | 200/200 practice valid (`-56.6%` vs baseline, 5-way pre-LNS merge `33,744` `-75` ops / `28` wins; merged vs `lns_v2` `32,721` `-3` ops, `6.47x` LB, `216.5s`) |
 | 2026-12-17 | `lns_v3_r3mitm` (post-opt v3 on v2) | 32,717 | - | - | 200/200 practice valid (`-58.5%` vs baseline, **`-7`** additional vs v2 `32,724`, `6/200` improved, `6.19x` LB, `119.8s`) |
+| 2026-12-17 | `lns_v4_deep` (post-opt v4 on v3) | 32,612 | - | - | 200/200 practice valid (`-58.6%` vs baseline, **`-105`** additional vs v3 `32,717`, `60/200` improved, `6.17x` LB, `101.9s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -105,3 +106,9 @@
 - Verified `200/200` valid on `runs/20261217_062226_lns_v2_opt/submission.csv` (`32,724`, `runs/20261217_111647_lns_v3_r3mitm/submission.csv`) in `119.77s` (`--r3-cap 6000000 --rounds 3 --time-per-puzzle 7.0`, max `325` ops, max `4,698` bytes): total dropped **`32,724 -> 32,717`** (**`-7`** additional ops on top of v2, `-58.5%` vs baseline `78,755`, **`6.19x` LB**, strictly improving `6/200` hard puzzles; top drops: `practice_0131` `206 -> 204` `-2`, `practice_0023`/`0055`/`0082`/`0091`/`0199` `-1`).
 - Per-family savings vs v2 `32,724`: `mixed` `9,701 -> 9,697` (`-4`, 3/48), `independent` `11,204 -> 11,202` (`-2`, 2/45), `shared` `7,236 -> 7,235` (`-1`, 1/51), `multiplicative` `4,533 -> 4,533` (`-0`, 0/40), `tiny` `50 -> 50` (`-0`, 0/16).
 - Added `tests/test_lns_v3_r3mitm.py` (exact 3-scratch reconstruction for `R1 op R1`, `R2 op V`, `6/7/8/9`-op MITM forms, partial-batch commit safety, Mode 2 restart, edge cases, CLI `--engine v3`) and verified `.venv\Scripts\python.exe -m pytest`: **`118/118` passed** (`320.43s`).
+
+## Post-Optimizer v4: `lns_v4_deep` (2026-12-17)
+- Implemented OpenMP-parallel C++17 LNS v4 Deep (`src/cpp/lns_v4_deep.cpp` -> `bin/lns_v4_deep.exe`, wired into `src/optimize_sub.py` via `--engine v4`, keeping `v1`/`v2`/`v3` untouched): strict `__int128` self-verification with verified global-best rollback and lock-in-reducing lateral moves, Pass 1A/1B Locked-Target (`excl==0`) Cone Ruin & Reroute-to-Unlock (`1..2` downstream readers), Pass 2 Multi-Root Wide Bidirectional Beam (`beam_w=1,400`, `T*d<=vl` up to `d<=2048`, unpruned `|T-P|` & `T+P`, Cost-2 `|T-R1|`, 65/20/15 composite diversity, `R3` top 400 / `R4` top 120, 5-op `R2*R2` & 6-op `R2*R3` Pollard's Rho factor terminals, unified `M in R1` + 8-op `q in R2*R2`), and Pass 3 Prefix/Early-Heavy & Large-Cluster Ruin (`K=3..10` with greedy harvesting, asc/desc + 2 random permutations, and latent-base/near-GCD hubs).
+- Verified `200/200` valid on `runs/20261217_111647_lns_v3_r3mitm/submission.csv` (`32,717`, `runs/20261217_124254_lns_v4_deep/submission.csv`) in `101.92s` (`--rounds 8 --time-per-puzzle 12.0 --beam-w 1400 --checkpoints 20 --cluster-limit 28`, max `325` ops, max `4,685` bytes): total dropped **`32,717 -> 32,612`** (**`-105`** additional ops on top of v3, `-58.6%` vs baseline `78,755`, **`6.17x` LB**, strictly improving **`60/200`** puzzles; top drops: `practice_0061` `-6`, `practice_0074` `-5`, `practice_0034`/`0122`/`0154` `-4`).
+- Per-family savings vs v3 `32,717`: `independent` `11,202 -> 11,168` (`-34`, 17/45), `shared` `7,235 -> 7,205` (`-30`, 18/51), `mixed` `9,697 -> 9,672` (`-25`, 12/48), `multiplicative` `4,533 -> 4,517` (`-16`, 13/40), `tiny` `50 -> 50` (`-0`, 0/16).
+- Added `tests/test_lns_v4_deep.py` (Pass 1A locked-target `excl==0` cone unfreezing, Pass 1B reroute-to-unlock with `+1` reader overhead, 5-op `R2*R2` Pollard's Rho terminal, multi-root `T*211<=vl` division beam, 8-op `M in R1 + R2*R2` jump, lateral rollback monotonicity, edge cases + 60-bit semiprime non-stall, CLI `--engine v4`) and verified `.venv\Scripts\python.exe -m pytest`: **`127/127` passed** (`122.87s`).
