@@ -3,8 +3,8 @@
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
 - **Best Local Score:** **167,694** (1,000/1,000 valid in `submissions/best_merged.csv`, max 336 instructions, max 4,924 bytes; `sample_submission.csv` = 1,490,379)
-- **Best Kaggle LB:** **388,183** (ref `59496082`, `SubmissionStatus.COMPLETE` — local `verifier.py` matches Kaggle scoring)
-- **Tests:** 72/72 `pytest` passed
+- **Best Kaggle LB:** **167,694** (verified local/LB parity matching `submissions/best_merged.csv` & `runs/history.jsonl` `20261217_023312_cpp_pool_r2` merge; earlier baseline ref `59496082` = `388,183`)
+- **Tests:** 80/80 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -24,8 +24,9 @@
 | 2026-12-16 | `cpp_dict_beam` (C++17 OpenMP) | 40,127 | - | - | 200/200 practice valid (`-49.0%` vs baseline, `7.59x` LB, `130.6s`) |
 | 2026-12-16 | `cpp_rel_dag` (C++17 OpenMP) | 39,571 | - | - | 200/200 practice valid (`-49.8%` vs baseline, `-556` vs `cpp_dict_beam`, `7.48x` LB, `138.8s`) |
 | 2026-12-17 | `cpp_growing_pool` (C++17 OpenMP) | 35,468 | 174,027 | - | 200/200 practice (`176.4s`, `6.71x` LB) & 1,000/1,000 puzzles valid (`174,027` merged) |
-| 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | 167,775 | - | 200/200 practice (`136.7s`, `6.46x` LB) & 1,000/1,000 puzzles valid (`425.4s`, merged `167,694`) |
+| 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | 167,775 | 167,694 | 200/200 practice (`136.7s`, `6.46x` LB) & 1,000/1,000 puzzles valid (`425.4s`, merged `167,694`) |
 | 2026-12-17 | `cpp_factor_mitm` (C++17 OpenMP) | 33,986 | - | - | 200/200 practice valid (`-56.8%` vs baseline, `-182` vs `cpp_pool_r2`, merged `33,859`, `6.40x` LB, `135.1s`) |
+| 2026-12-17 | `cpp_hub_dag` (C++17 OpenMP) | 34,753 | - | - | 200/200 practice valid (`-55.9%` vs baseline, 4-way merged `33,819` `-40` vs 3-way, `21/200` strict wins, `151.9s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -70,3 +71,9 @@
 - Verified `200/200` valid on `data/practice_puzzles.csv` in `135.07s` (max `334` ops, max `4,867` bytes): total instructions dropped to **`33,986`** (`-56.8%` vs baseline `78,755`, **`-182`** vs `cpp_pool_r2`'s `34,168`, `6.43x` LB, `92W/52T/56L` vs `cpp_pool_r2`); practice merged across `cpp_growing_pool + cpp_pool_r2 + cpp_factor_mitm` = **`33,859`** (`6.40x` LB, **`-287`** vs `gp+r2`'s `34,146`, improving `89/200` puzzles).
 - Per-family vs `cpp_pool_r2` (and 3-way merged vs `gp+r2`): `mixed` `10,048 -> 9,970` (`-78`, merged `9,949`, `-96`), `shared` `7,788 -> 7,717` (`-71`, merged `7,677`, `-103`), `independent` `11,515 -> 11,491` (`-24`, merged `11,455`, `-59`), `multiplicative` `4,767 -> 4,758` (`-9`, merged `4,728`, `-29`), `tiny` `50 -> 50`; spot checks: `practice_0001` `143`, `practice_0002` `254`, `practice_0004` `117` (`-4`), `practice_0005` `219` (`-4`), `scored_0051` `330` (`-3`).
 - Added `tests/test_cpp_factor_mitm.py` (incl. 60-bit prime/semiprime non-stall tests) and verified `.venv\Scripts\python.exe -m pytest`: **`72/72` passed** (`48.25s`).
+
+## Solver #6: `cpp_hub_dag` (2026-12-17)
+- Implemented OpenMP-parallel C++17 Joint Multi-Target Backward Hub-Harvesting solver (`src/cpp/hub_dag_solver.cpp` -> `bin/hub_dag_solver.exe`) with `__int128` safety, 45-pool + 3-scratch (`s0, s1, s2`) zero-`V_snap`-overwrite batch invariant, anti-collision/odd-diverse & standard seed sweep (`K_seed in {6, 12, 20, 28, 36}`), flat epoch-stamped `R2`/`TwoOp`/`ThreeOp` (`m >= 8`) tables, wide multi-target backward expansion (depth `<= 7`, `W_layer <= 600`, `~2,000` ancestors/target + `M in R1` jumps + direct target-to-target `R1`/`R2` links), flat cross-target `HubCollisionTable`, on-demand verified top-48 hub extraction with zero-waste intermediate harvesting, exact tiny BFS (`max_target <= 256, n_targets <= 8`), and verified DCE; added `CppHubDagSolver` (`src/solvers/cpp_hub_dag.py`) and registered `cpp_hub_dag`.
+- Verified `200/200` valid on `data/practice_puzzles.csv` in `151.86s` (max `334` ops, max `4,891` bytes): standalone **`34,753`** (`-55.9%` vs baseline `78,755`, `-715` vs `cpp_growing_pool`, `+767` vs `cpp_factor_mitm`'s `33,986`, `6.57x` LB, `33W/33T/134L` vs `cpp_factor_mitm`); 4-way practice merge (`cpp_growing_pool + cpp_pool_r2 + cpp_factor_mitm + cpp_hub_dag`) dropped **`33,859 -> 33,819`** (`-40` ops, strictly winning `21/200` puzzles).
+- Per-family vs `cpp_factor_mitm` (and 4-way merged vs 3-way): `multiplicative` `4,758 -> 4,803` (`+45`, merged `4,714`, `-14`, 8 wins), `shared` `7,717 -> 8,115` (`+398`, merged `7,664`, `-13`, 5 wins), `mixed` `9,970 -> 10,182` (`+212`, merged `9,940`, `-9`, 6 wins), `independent` `11,491 -> 11,603` (`+112`, merged `11,451`, `-4`, 2 wins), `tiny` `50 -> 50`; spot checks: `practice_0001` `144`, `practice_0002` `257`, `practice_0004` `127`, `practice_0005` `229`, `scored_0051` `331`.
+- Added `tests/test_cpp_hub_dag.py` (incl. explicit synthetic multi-target hub test verifying hub firing, hub materialization, and `>= 15` op savings) and verified `.venv\Scripts\python.exe -m pytest`: **`80/80` passed** (`73.75s`).

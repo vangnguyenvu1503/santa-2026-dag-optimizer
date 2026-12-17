@@ -7,6 +7,7 @@ from src.solvers.baseline import BaselineSolver
 from src.solvers.cpp_dict_beam import CppDictBeamSolver
 from src.solvers.cpp_factor_mitm import CppFactorMitmSolver
 from src.solvers.cpp_growing_pool import CppGrowingPoolSolver
+from src.solvers.cpp_hub_dag import CppHubDagSolver
 from src.solvers.cpp_pool_r2 import CppPoolR2Solver
 from src.solvers.cpp_rel_dag import CppRelDagSolver
 from src.solvers.search_template import (
@@ -21,6 +22,7 @@ SOLVER_REGISTRY: dict[str, type[BaseSolver]] = {
     "cpp_dict_beam": CppDictBeamSolver,
     "cpp_factor_mitm": CppFactorMitmSolver,
     "cpp_growing_pool": CppGrowingPoolSolver,
+    "cpp_hub_dag": CppHubDagSolver,
     "cpp_pool_r2": CppPoolR2Solver,
     "cpp_rel_dag": CppRelDagSolver,
     "dp_template": DPChainSolverTemplate,
@@ -42,6 +44,7 @@ __all__ = [
     "CppDictBeamSolver",
     "CppFactorMitmSolver",
     "CppGrowingPoolSolver",
+    "CppHubDagSolver",
     "CppPoolR2Solver",
     "CppRelDagSolver",
     "CppSolverAdapter",

@@ -19,3 +19,6 @@ submissions/
 .vscode/
 .idea/
 *.log
+
+# Compiled solver binaries
+bin/
