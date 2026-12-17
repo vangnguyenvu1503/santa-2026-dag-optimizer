@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **162,063** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,795 bytes; `sample_submission.csv` = 1,490,379)
-- **Best Kaggle LB:** **162,063** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `162,194` / `162,353` / `163,564` / `167,694` / baseline `388,183`)
-- **Tests:** 127/127 `pytest` passed
+- **Best Local Score:** **161,553** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,780 bytes; `sample_submission.csv` = 1,490,379)
+- **Best Kaggle LB:** **161,553** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `162,063` / `162,194` / `162,353` / `163,564` / `167,694` / baseline `388,183`)
+- **Tests:** 137/137 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -31,7 +31,8 @@
 | 2026-12-17 | `lns_v2_optimizer` (post-opt v2 on v1) | 32,724 | 162,353 | 162,353 | 200/200 practice valid (`-58.4%` vs baseline, **`-197`** additional vs v1 `32,921`, `103/200` improved, `6.19x` LB, `115.8s`) |
 | 2026-12-17 | `cpp_dense_mitm` (C++17 OpenMP) | 34,218 | - | - | 200/200 practice valid (`-56.6%` vs baseline, 5-way pre-LNS merge `33,744` `-75` ops / `28` wins; merged vs `lns_v2` `32,721` `-3` ops, `6.47x` LB, `216.5s`) |
 | 2026-12-17 | `lns_v3_r3mitm` (post-opt v3 on v2) | 32,717 | - | - | 200/200 practice valid (`-58.5%` vs baseline, **`-7`** additional vs v2 `32,724`, `6/200` improved, `6.19x` LB, `119.8s`) |
-| 2026-12-17 | `lns_v4_deep` (post-opt v4 on v3) | 32,612 | - | - | 200/200 practice valid (`-58.6%` vs baseline, **`-105`** additional vs v3 `32,717`, `60/200` improved, `6.17x` LB, `101.9s`) |
+| 2026-12-17 | `lns_v4_deep` (post-opt v4 on v3) | 32,612 | 161,553 | 161,553 | 200/200 practice (`-105` vs v3 `32,717`, `60/200`, `101.9s`) & 1,000/1,000 puzzles valid (`-510` vs `162,063`, `299/1,000` improved) |
+| 2026-12-17 | `lns_v5_ils` (post-opt v5 on v4) | 32,413 | - | - | 200/200 practice valid (`-58.8%` vs baseline, **`-199`** additional vs v4 `32,612`, `97/200` improved, `6.13x` LB, `124.1s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -112,3 +113,9 @@
 - Verified `200/200` valid on `runs/20261217_111647_lns_v3_r3mitm/submission.csv` (`32,717`, `runs/20261217_124254_lns_v4_deep/submission.csv`) in `101.92s` (`--rounds 8 --time-per-puzzle 12.0 --beam-w 1400 --checkpoints 20 --cluster-limit 28`, max `325` ops, max `4,685` bytes): total dropped **`32,717 -> 32,612`** (**`-105`** additional ops on top of v3, `-58.6%` vs baseline `78,755`, **`6.17x` LB**, strictly improving **`60/200`** puzzles; top drops: `practice_0061` `-6`, `practice_0074` `-5`, `practice_0034`/`0122`/`0154` `-4`).
 - Per-family savings vs v3 `32,717`: `independent` `11,202 -> 11,168` (`-34`, 17/45), `shared` `7,235 -> 7,205` (`-30`, 18/51), `mixed` `9,697 -> 9,672` (`-25`, 12/48), `multiplicative` `4,533 -> 4,517` (`-16`, 13/40), `tiny` `50 -> 50` (`-0`, 0/16).
 - Added `tests/test_lns_v4_deep.py` (Pass 1A locked-target `excl==0` cone unfreezing, Pass 1B reroute-to-unlock with `+1` reader overhead, 5-op `R2*R2` Pollard's Rho terminal, multi-root `T*211<=vl` division beam, 8-op `M in R1 + R2*R2` jump, lateral rollback monotonicity, edge cases + 60-bit semiprime non-stall, CLI `--engine v4`) and verified `.venv\Scripts\python.exe -m pytest`: **`127/127` passed** (`122.87s`).
+
+## Post-Optimizer v5: `lns_v5_ils` (2026-12-17)
+- Implemented OpenMP-parallel C++17 LNS v5 ILS (`src/cpp/lns_v5_ils.cpp` -> `bin/lns_v5_ils.exe`, wired into `src/optimize_sub.py` via `--engine v5 --ils-kicks`, keeping `v1`–`v4` untouched): strict `__int128` global-best self-verification with `+4`-op temporary ILS slack, Pass 1 SSA distributive/re-association/duplicate-chain rewriter & 3-to-2/4-to-3 exclusive cone superoptimizer (targets & shared non-targets), Pass 2 unrestricted `v1 % M` residue buckets (`<= 160` medium `M in R1` covering `v1 > M`) + in-beam exact-division (`x*d<=vl`, `cost<=4`, top 64 nodes) & `x ± v1` hits, and Pass 3 True ILS (heavy ruin across Early-Prefix / Heaviest-Locked-Cluster / Random-Subset / Full-Basin-Perturbation -> diverse rebuild + hub injection -> 2-round fast polish -> global-best commit).
+- Verified `200/200` valid on `runs/20261217_124254_lns_v4_deep/submission.csv` (`32,612`, `runs/20261217_132955_lns_v5_ils/submission.csv`) in `124.08s` (`--ils-kicks 6 --time-per-puzzle 12.0 --beam-w 1400 --checkpoints 20`, max `323` ops, max `4,672` bytes): total dropped **`32,612 -> 32,413`** (**`-199`** additional ops on top of v4, `-58.8%` vs baseline `78,755`, **`6.13x` LB**, strictly improving **`97/200`** puzzles; top drops: `practice_0133`/`0153` `-8`, `practice_0074`/`0088`/`0147` `-6`).
+- Per-family savings vs v4 `32,612`: `shared` `7,205 -> 7,120` (`-85`, 31/51), `independent` `11,168 -> 11,119` (`-49`, 28/45), `mixed` `9,672 -> 9,635` (`-37`, 22/48), `multiplicative` `4,517 -> 4,489` (`-28`, 16/40), `tiny` `50 -> 50` (`-0`, 0/16).
+- Added `tests/test_lns_v5_ils.py` (SSA distributive factoring & re-association, 4-to-3 cone superopt on shared non-target, unrestricted `v1 % M` with `v1 > M`, in-beam `x*7<=vl` at `g=2` when `T*7>vl`, ILS heavy ruin & temp `+1..+2` rebuild unlocking polish win, monotonicity, edge cases + 60-bit semiprime non-stall, CLI `--engine v5`) and verified `.venv\Scripts\python.exe -m pytest`: **`137/137` passed** (`133.94s`).
