@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **174,027** (1,000/1,000 valid in `submissions/best_merged.csv`, max 344 instructions, max 5,041 bytes; `sample_submission.csv` = 1,490,379)
+- **Best Local Score:** **167,694** (1,000/1,000 valid in `submissions/best_merged.csv`, max 336 instructions, max 4,924 bytes; `sample_submission.csv` = 1,490,379)
 - **Best Kaggle LB:** **388,183** (ref `59496082`, `SubmissionStatus.COMPLETE` — local `verifier.py` matches Kaggle scoring)
-- **Tests:** 64/64 `pytest` passed
+- **Tests:** 72/72 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -24,7 +24,8 @@
 | 2026-12-16 | `cpp_dict_beam` (C++17 OpenMP) | 40,127 | - | - | 200/200 practice valid (`-49.0%` vs baseline, `7.59x` LB, `130.6s`) |
 | 2026-12-16 | `cpp_rel_dag` (C++17 OpenMP) | 39,571 | - | - | 200/200 practice valid (`-49.8%` vs baseline, `-556` vs `cpp_dict_beam`, `7.48x` LB, `138.8s`) |
 | 2026-12-17 | `cpp_growing_pool` (C++17 OpenMP) | 35,468 | 174,027 | - | 200/200 practice (`176.4s`, `6.71x` LB) & 1,000/1,000 puzzles valid (`174,027` merged) |
-| 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | - | - | 200/200 practice valid (`-56.6%` vs baseline, `-1,300` vs `cpp_growing_pool`, merged `34,146`, `6.46x` LB, `136.7s`) |
+| 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | 167,775 | - | 200/200 practice (`136.7s`, `6.46x` LB) & 1,000/1,000 puzzles valid (`425.4s`, merged `167,694`) |
+| 2026-12-17 | `cpp_factor_mitm` (C++17 OpenMP) | 33,986 | - | - | 200/200 practice valid (`-56.8%` vs baseline, `-182` vs `cpp_pool_r2`, merged `33,859`, `6.40x` LB, `135.1s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -63,3 +64,9 @@
 - Verified `200/200` valid on `data/practice_puzzles.csv` in `136.66s` (max `333` ops, max `4,877` bytes): total instructions dropped to **`34,168`** (`-56.6%` vs baseline `78,755`, **`-1,300`** vs `cpp_growing_pool`'s `35,468`, `6.46x` LB; `169W/22T/9L` vs `cpp_growing_pool`; merged `cpp_growing_pool + cpp_pool_r2` = **`34,146`**, `-1,322`).
 - Per-family vs `cpp_growing_pool`: `shared` `8,292 -> 7,788` (`-504`), `mixed` `10,427 -> 10,048` (`-379`), `independent` `11,809 -> 11,515` (`-294`), `multiplicative` `4,890 -> 4,767` (`-123`), `tiny` `50 -> 50`; spot checks: `practice_0001` `143` (`-8`), `practice_0002` `252` (`-13`), `practice_0004` `121` (`-4`), `practice_0005` `223` (`-7`), `scored_0051` `333` (`-2`).
 - Added `tests/test_cpp_pool_r2.py` and verified `.venv\Scripts\python.exe -m pytest`: **`64/64` passed** (`93.04s`).
+
+## Solver #5: `cpp_factor_mitm` (2026-12-17)
+- Implemented OpenMP-parallel C++17 Factor-Guided MITM + Balanced Binary-Tree Split solver (`src/cpp/factor_mitm_solver.cpp` -> `bin/factor_mitm_solver.exe`) with 64-bit Montgomery deterministic Miller-Rabin (`{2..37}`), trial division up to `101`, bounded Brent's Pollard's Rho (batched GCD every 64 steps, per-puzzle memoized cache), 45-pool + 3-scratch (`s0, s1, s2`) architecture with epoch-stamped `R2` + full `R3` (`R2 op V` & `R1 op R1` into `s1` via `s2`), divisor-in-`R2`/`R3` jumps (`x`, `x ± r`, `x * d`, `x ± r1`), balanced binary-tree splits (`A * B ± r` with 2-scratch `B` sub-beam), puzzle-tailored factor-biased seed, and verified DCE; added `CppFactorMitmSolver` (`src/solvers/cpp_factor_mitm.py`) and registered `cpp_factor_mitm`.
+- Verified `200/200` valid on `data/practice_puzzles.csv` in `135.07s` (max `334` ops, max `4,867` bytes): total instructions dropped to **`33,986`** (`-56.8%` vs baseline `78,755`, **`-182`** vs `cpp_pool_r2`'s `34,168`, `6.43x` LB, `92W/52T/56L` vs `cpp_pool_r2`); practice merged across `cpp_growing_pool + cpp_pool_r2 + cpp_factor_mitm` = **`33,859`** (`6.40x` LB, **`-287`** vs `gp+r2`'s `34,146`, improving `89/200` puzzles).
+- Per-family vs `cpp_pool_r2` (and 3-way merged vs `gp+r2`): `mixed` `10,048 -> 9,970` (`-78`, merged `9,949`, `-96`), `shared` `7,788 -> 7,717` (`-71`, merged `7,677`, `-103`), `independent` `11,515 -> 11,491` (`-24`, merged `11,455`, `-59`), `multiplicative` `4,767 -> 4,758` (`-9`, merged `4,728`, `-29`), `tiny` `50 -> 50`; spot checks: `practice_0001` `143`, `practice_0002` `254`, `practice_0004` `117` (`-4`), `practice_0005` `219` (`-4`), `scored_0051` `330` (`-3`).
+- Added `tests/test_cpp_factor_mitm.py` (incl. 60-bit prime/semiprime non-stall tests) and verified `.venv\Scripts\python.exe -m pytest`: **`72/72` passed** (`48.25s`).
