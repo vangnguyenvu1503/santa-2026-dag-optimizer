@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **163,564** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,795 bytes; `sample_submission.csv` = 1,490,379)
-- **Best Kaggle LB:** **163,564** (verified local/LB parity matching `submissions/best_merged.csv` & `runs/history.jsonl` `20261217_052435_lns_opt` merge; earlier ref `167,694` / baseline `388,183`)
-- **Tests:** 99/99 `pytest` passed
+- **Best Local Score:** **162,353** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,795 bytes; `sample_submission.csv` = 1,490,379)
+- **Best Kaggle LB:** **162,353** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `163,564` / `167,694` / baseline `388,183`)
+- **Tests:** 108/108 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -28,7 +28,8 @@
 | 2026-12-17 | `cpp_factor_mitm` (C++17 OpenMP) | 33,986 | - | - | 200/200 practice valid (`-56.8%` vs baseline, `-182` vs `cpp_pool_r2`, merged `33,859`, `6.40x` LB, `135.1s`) |
 | 2026-12-17 | `cpp_hub_dag` (C++17 OpenMP) | 34,753 | - | - | 200/200 practice valid (`-55.9%` vs baseline, 4-way merged `33,819` `-40` vs 3-way, `21/200` strict wins, `151.9s`) |
 | 2026-12-17 | `lns_optimizer` (post-opt v1) | 32,921 | 163,564 | 163,564 | 200/200 practice (`-898` vs 4-way merge `33,819`, `105.9s`) & 1,000/1,000 puzzles valid (`-4,130` vs `167,694`, `899/1,000` improved, `428.4s`) |
-| 2026-12-17 | `lns_v2_optimizer` (post-opt v2 on v1) | 32,724 | - | - | 200/200 practice valid (`-58.4%` vs baseline, **`-197`** additional vs v1 `32,921`, `103/200` improved, `6.19x` LB, `115.8s`) |
+| 2026-12-17 | `lns_v2_optimizer` (post-opt v2 on v1) | 32,724 | 162,353 | 162,353 | 200/200 practice valid (`-58.4%` vs baseline, **`-197`** additional vs v1 `32,921`, `103/200` improved, `6.19x` LB, `115.8s`) |
+| 2026-12-17 | `cpp_dense_mitm` (C++17 OpenMP) | 34,218 | - | - | 200/200 practice valid (`-56.6%` vs baseline, 5-way pre-LNS merge `33,744` `-75` ops / `28` wins; merged vs `lns_v2` `32,721` `-3` ops, `6.47x` LB, `216.5s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -91,3 +92,9 @@
 - Verified `200/200` valid on `runs/20261217_052142_lns_opt/submission.csv` (`32,921`, `runs/20261217_062226_lns_v2_opt/submission.csv`) in `115.80s` (`--rounds 8 --time-per-puzzle 10.0 --beam-w 700 --checkpoints 20 --cluster-limit 24`, max `325` ops, max `4,698` bytes): total dropped **`32,921 -> 32,724`** (**`-197`** additional ops on top of v1, `-58.4%` vs baseline `78,755`, **`6.19x` LB**, strictly improving **`103/200`** puzzles; top drops: `practice_0064` `-6`, `practice_0003`/`0017`/`0034`/`0088` `-5`).
 - Per-family additional savings vs v1 `32,921`: `mixed` `9,768 -> 9,701` (`-67`, 34/48), `shared` `7,298 -> 7,236` (`-62`, 29/51), `independent` `11,249 -> 11,204` (`-45`, 23/45), `multiplicative` `4,556 -> 4,533` (`-23`, 17/40), `tiny` `50 -> 50` (0/16); spot checks: `practice_0001` `138` (`-1`), `practice_0002` `249` (`-1`), `practice_0004` `112` (`-1`), `practice_0005` `217`.
 - Added `tests/test_lns_v2_optimizer.py` (SSA min-liveness rescheduling, frozen shared-seed elimination where v1 stalls, non-pruned exact-division trick, direct `A in R2` MITM, `K=4` cluster + latent-hub repair, edge cases, CLI `--engine v2`) and verified `.venv\Scripts\python.exe -m pytest`: **`99/99` passed** (`89.37s`).
+
+## Solver #7: `cpp_dense_mitm` (2026-12-17)
+- Implemented OpenMP-parallel C++17 Scale-Engineered Anti-Collision `R2` + Full Symmetric 60-Bit `A in R2` Meet-in-the-Middle solver (`src/cpp/dense_mitm_solver.cpp` -> `bin/dense_mitm_solver.exe`) with `__int128` safety, 45-pool + 3-scratch (`s0, s1, s2`) zero stale-register invariant, `1,048,576`-slot epoch-stamped `R2` (`cap = 524,288`) + `256 KB` L2 blocked Bloom (`V U R1 U R2`), Direction 1 (`rem in V..R2, q in V..R4`) & Direction 2 (`q in V..R2, rem in R3..R4`) 3-scratch MITM with `T/d`, `T*d<=vl`, `T±c` pre-transforms, `beam_w=400`, 2-target linear combinations (`a*P1 ± b*P2`, `1<=a,b<=8`), middle-scale harvesting, multi-seed basin sweep, exact tiny BFS (`<=256`), and verified DCE; added `CppDenseMitmSolver` (`src/solvers/cpp_dense_mitm.py`) and registered `cpp_dense_mitm`.
+- Verified `200/200` valid on `data/practice_puzzles.csv` (`runs/20261217_095315_cpp_dense_mitm/submission.csv`) in `216.46s` (max `334` ops, max `4,887` bytes): standalone **`34,218`** (`-56.6%` vs baseline `78,755`, `+232` vs `cpp_factor_mitm`'s `33,986`, `52W/37T/111L`, `6.47x` LB); 5-way pre-LNS merge (`gp + r2 + fm + hd + dm`) dropped **`33,819 -> 33,744`** (**`-75`** ops, `28/200` strict wins); merged against `runs/20261217_062226_lns_v2_opt/submission.csv` (`32,724`) dropped **`32,724 -> 32,721`** (**`-3`** ops, beating LNS v2 on `practice_0090` `-2` and `practice_0102` `-1`).
+- Per-family vs `cpp_factor_mitm` (and 5-way merged vs 4-way): `independent` `11,491 -> 11,529` (`+38`, merged `11,433` `-18`), `mixed` `9,970 -> 10,032` (`+62`, merged `9,916` `-24`), `multiplicative` `4,758 -> 4,814` (`+56`, merged `4,712` `-2`), `shared` `7,717 -> 7,793` (`+76`, merged `7,633` `-31`), `tiny` `50 -> 50`; spot checks: `practice_0001` `148`, `practice_0002` `249` (ties LNS v2), `practice_0004` `122`, `practice_0005` `223`, `scored_0051` `334`.
+- Added `tests/test_cpp_dense_mitm.py` (explicit Direction 1 `rem in R2, q in R3/R4` & Direction 2 `q in R2, rem in R3/R4` 3-scratch verification + edge cases + competition spot checks) and verified `.venv\Scripts\python.exe -m pytest`: **`108/108` passed** (`297.79s`).

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from src.solvers.base import BaseSolver
 from src.solvers.baseline import BaselineSolver
+from src.solvers.cpp_dense_mitm import CppDenseMitmSolver
 from src.solvers.cpp_dict_beam import CppDictBeamSolver
 from src.solvers.cpp_factor_mitm import CppFactorMitmSolver
 from src.solvers.cpp_growing_pool import CppGrowingPoolSolver
@@ -19,6 +20,7 @@ from src.solvers.search_template import (
 SOLVER_REGISTRY: dict[str, type[BaseSolver]] = {
     "baseline": BaselineSolver,
     "beam_template": BeamSearchSolverTemplate,
+    "cpp_dense_mitm": CppDenseMitmSolver,
     "cpp_dict_beam": CppDictBeamSolver,
     "cpp_factor_mitm": CppFactorMitmSolver,
     "cpp_growing_pool": CppGrowingPoolSolver,
@@ -41,6 +43,7 @@ __all__ = [
     "BaseSolver",
     "BaselineSolver",
     "BeamSearchSolverTemplate",
+    "CppDenseMitmSolver",
     "CppDictBeamSolver",
     "CppFactorMitmSolver",
     "CppGrowingPoolSolver",
