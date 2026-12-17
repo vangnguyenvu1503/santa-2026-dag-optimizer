@@ -42,6 +42,8 @@ V4_BINARY_NAME = "lns_v4_deep.exe" if sys.platform == "win32" else "lns_v4_deep"
 V4_BINARY_PATH = REPO_ROOT / "bin" / V4_BINARY_NAME
 V5_BINARY_NAME = "lns_v5_ils.exe" if sys.platform == "win32" else "lns_v5_ils"
 V5_BINARY_PATH = REPO_ROOT / "bin" / V5_BINARY_NAME
+V6_BINARY_NAME = "lns_v6_super.exe" if sys.platform == "win32" else "lns_v6_super"
+V6_BINARY_PATH = REPO_ROOT / "bin" / V6_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -88,9 +90,9 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3", "v4", "v5"):
+    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6"):
         raise ValueError(
-            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', or 'v5'."
+            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', or 'v6'."
         )
     if len(puzzles) != len(programs):
         raise ValueError(
@@ -103,23 +105,26 @@ def optimize_programs(
     is_v3 = engine == "v3"
     is_v4 = engine == "v4"
     is_v5 = engine == "v5"
+    is_v6 = engine == "v6"
     eff_rounds = (
         rounds
         if rounds is not None
-        else (4 if is_v5 else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
+        else (4 if (is_v5 or is_v6) else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
     )
     eff_tpp = (
         time_per_puzzle
         if time_per_puzzle is not None
-        else (12.0 if (is_v4 or is_v5) else (8.0 if is_v3 else (10.0 if is_v2 else 8.0)))
+        else (12.0 if (is_v4 or is_v5 or is_v6) else (8.0 if is_v3 else (10.0 if is_v2 else 8.0)))
     )
     eff_beam_w = (
         beam_w
         if beam_w is not None
-        else (1400 if (is_v4 or is_v5) else (300 if is_v3 else (700 if is_v2 else 500)))
+        else (1400 if (is_v4 or is_v5 or is_v6) else (300 if is_v3 else (700 if is_v2 else 500)))
     )
     eff_checkpoints = (
-        checkpoints if checkpoints is not None else (20 if (is_v2 or is_v4 or is_v5) else 16)
+        checkpoints
+        if checkpoints is not None
+        else (20 if (is_v2 or is_v4 or is_v5 or is_v6) else 16)
     )
     eff_cluster_limit = (
         cluster_limit
@@ -127,33 +132,48 @@ def optimize_programs(
         else (
             pair_limit
             if pair_limit is not None
-            else (28 if (is_v4 or is_v5) else (24 if is_v2 else 12))
+            else (28 if (is_v4 or is_v5 or is_v6) else (24 if is_v2 else 12))
         )
     )
     eff_r3_cap = r3_cap if r3_cap is not None else 6000000
-    eff_ils_kicks = ils_kicks if ils_kicks is not None else 6
+    eff_ils_kicks = ils_kicks if ils_kicks is not None else (8 if is_v6 else 6)
+    eff_seed = (42 if seed is None else seed) if is_v6 else seed
 
     default_bin = (
-        V5_BINARY_PATH
-        if is_v5
+        V6_BINARY_PATH
+        if is_v6
         else (
-            V4_BINARY_PATH
-            if is_v4
-            else (V3_BINARY_PATH if is_v3 else (V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH))
+            V5_BINARY_PATH
+            if is_v5
+            else (
+                V4_BINARY_PATH
+                if is_v4
+                else (
+                    V3_BINARY_PATH
+                    if is_v3
+                    else (V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH)
+                )
+            )
         )
     )
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
         src_cpp = (
-            "src/cpp/lns_v5_ils.cpp"
-            if is_v5
+            "src/cpp/lns_v6_super.cpp"
+            if is_v6
             else (
-                "src/cpp/lns_v4_deep.cpp"
-                if is_v4
+                "src/cpp/lns_v5_ils.cpp"
+                if is_v5
                 else (
-                    "src/cpp/lns_v3_r3mitm.cpp"
-                    if is_v3
-                    else ("src/cpp/lns_v2_optimizer.cpp" if is_v2 else "src/cpp/lns_optimizer.cpp")
+                    "src/cpp/lns_v4_deep.cpp"
+                    if is_v4
+                    else (
+                        "src/cpp/lns_v3_r3mitm.cpp"
+                        if is_v3
+                        else (
+                            "src/cpp/lns_v2_optimizer.cpp" if is_v2 else "src/cpp/lns_optimizer.cpp"
+                        )
+                    )
                 )
             )
         )
@@ -201,13 +221,13 @@ def optimize_programs(
             str(eff_beam_w),
             "--checkpoints",
             str(eff_checkpoints),
-            "--cluster-limit" if (is_v2 or is_v4 or is_v5) else "--pair-limit",
+            "--cluster-limit" if (is_v2 or is_v4 or is_v5 or is_v6) else "--pair-limit",
             str(eff_cluster_limit),
         ]
-        if is_v5:
+        if is_v5 or is_v6:
             cmd.extend(["--ils-kicks", str(eff_ils_kicks)])
-        if (is_v2 or is_v4 or is_v5) and seed is not None:
-            cmd.extend(["--seed", str(seed)])
+        if (is_v2 or is_v4 or is_v5 or is_v6) and eff_seed is not None:
+            cmd.extend(["--seed", str(eff_seed)])
     cmd.extend(extra_args)
 
     if timeout_sec is None:
@@ -275,21 +295,21 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3", "v4", "v5"),
+        choices=("v1", "v2", "v3", "v4", "v5", "v6"),
         default="v2",
-        help="LNS optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), or 'v5' (LNS v5 ILS).",
+        help="LNS optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), or 'v6' (LNS v6 Super).",
     )
     parser.add_argument(
         "--rounds",
         type=int,
         default=None,
-        help="Maximum LNS rounds per puzzle (default: 8 for v2/v4, 6 for v1, 4 for v5, 3 for v3).",
+        help="Maximum LNS rounds per puzzle (default: 8 for v2/v4, 6 for v1, 4 for v5/v6, 3 for v3).",
     )
     parser.add_argument(
         "--ils-kicks",
         type=int,
-        default=6,
-        help="Number of heavy ILS ruin-rebuild-polish kicks for v5 (default: 6).",
+        default=None,
+        help="Number of heavy ILS ruin-rebuild-polish kicks (default: 8 for v6, 6 for v5).",
     )
     parser.add_argument(
         "--time-per-puzzle",
@@ -331,7 +351,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--seed",
         type=int,
         default=None,
-        help="Optional deterministic PRNG seed for v2 random cluster neighborhoods.",
+        help="Deterministic PRNG seed (default: 42 for v6; optional for v2/v3/v4/v5).",
     )
     parser.add_argument(
         "--top-k",
@@ -418,23 +438,26 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_v3 = args.engine == "v3"
     is_v4 = args.engine == "v4"
     is_v5 = args.engine == "v5"
+    is_v6 = args.engine == "v6"
     eff_rounds = (
         args.rounds
         if args.rounds is not None
-        else (4 if is_v5 else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
+        else (4 if (is_v5 or is_v6) else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
     )
     eff_tpp = (
         args.time_per_puzzle
         if args.time_per_puzzle is not None
-        else (12.0 if (is_v4 or is_v5) else (8.0 if is_v3 else (10.0 if is_v2 else 8.0)))
+        else (12.0 if (is_v4 or is_v5 or is_v6) else (8.0 if is_v3 else (10.0 if is_v2 else 8.0)))
     )
     eff_beam_w = (
         args.beam_w
         if args.beam_w is not None
-        else (1400 if (is_v4 or is_v5) else (300 if is_v3 else (700 if is_v2 else 500)))
+        else (1400 if (is_v4 or is_v5 or is_v6) else (300 if is_v3 else (700 if is_v2 else 500)))
     )
     eff_checkpoints = (
-        args.checkpoints if args.checkpoints is not None else (20 if (is_v2 or is_v4 or is_v5) else 16)
+        args.checkpoints
+        if args.checkpoints is not None
+        else (20 if (is_v2 or is_v4 or is_v5 or is_v6) else 16)
     )
     eff_cluster_limit = (
         args.cluster_limit
@@ -442,14 +465,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         else (
             args.pair_limit
             if args.pair_limit is not None
-            else (28 if (is_v4 or is_v5) else (24 if is_v2 else 12))
+            else (28 if (is_v4 or is_v5 or is_v6) else (24 if is_v2 else 12))
         )
     )
     eff_r3_cap = args.r3_cap
-    eff_ils_kicks = args.ils_kicks
+    eff_ils_kicks = args.ils_kicks if args.ils_kicks is not None else (8 if is_v6 else 6)
+    eff_seed = (42 if args.seed is None else args.seed) if is_v6 else args.seed
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if is_v5:
+    if is_v6:
+        run_id = f"{timestamp}_lns_v6_super"
+    elif is_v5:
         run_id = f"{timestamp}_lns_v5_ils"
     elif is_v4:
         run_id = f"{timestamp}_lns_v4_deep"
@@ -477,7 +503,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cluster_limit=eff_cluster_limit,
         r3_cap=eff_r3_cap,
         ils_kicks=eff_ils_kicks,
-        seed=args.seed,
+        seed=eff_seed,
         binary_path=args.binary,
     )
     elapsed_sec = time.perf_counter() - t0
@@ -556,6 +582,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["r3_cap"] = eff_r3_cap
         if args.seed is not None:
             params_dict["seed"] = args.seed
+    elif is_v6:
+        params_dict["checkpoints"] = eff_checkpoints
+        params_dict["cluster_limit"] = eff_cluster_limit
+        params_dict["ils_kicks"] = eff_ils_kicks
+        params_dict["seed"] = eff_seed
     elif is_v5:
         params_dict["checkpoints"] = eff_checkpoints
         params_dict["cluster_limit"] = eff_cluster_limit
@@ -572,12 +603,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["pair_limit"] = eff_cluster_limit
 
     solver_name = (
-        "lns_v5_ils"
-        if is_v5
+        "lns_v6_super"
+        if is_v6
         else (
-            "lns_v4_deep"
-            if is_v4
-            else ("lns_v3_r3mitm" if is_v3 else ("lns_v2_optimizer" if is_v2 else "lns_optimizer"))
+            "lns_v5_ils"
+            if is_v5
+            else (
+                "lns_v4_deep"
+                if is_v4
+                else (
+                    "lns_v3_r3mitm"
+                    if is_v3
+                    else ("lns_v2_optimizer" if is_v2 else "lns_optimizer")
+                )
+            )
         )
     )
 
@@ -604,6 +643,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         "params": params_dict,
         "submission_csv": str(out_csv),
     }
+    if is_v6:
+        summary["seed"] = eff_seed
     if family_stats:
         summary["per_family"] = family_stats
 
