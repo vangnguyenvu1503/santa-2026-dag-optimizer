@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **388,183** (1,000/1,000 valid, max 730 instructions, max 10,818 bytes; `sample_submission.csv` = 1,490,379)
+- **Best Local Score:** **174,027** (1,000/1,000 valid in `submissions/best_merged.csv`, max 344 instructions, max 5,041 bytes; `sample_submission.csv` = 1,490,379)
 - **Best Kaggle LB:** **388,183** (ref `59496082`, `SubmissionStatus.COMPLETE` — local `verifier.py` matches Kaggle scoring)
-- **Tests:** 57/57 `pytest` passed
+- **Tests:** 64/64 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -23,7 +23,8 @@
 | 2026-12-07 | `baseline` (radix Horner) | 78,755 | 388,183 | 388,183 | Verified exact parity between local `verifier.py` and Kaggle LB |
 | 2026-12-16 | `cpp_dict_beam` (C++17 OpenMP) | 40,127 | - | - | 200/200 practice valid (`-49.0%` vs baseline, `7.59x` LB, `130.6s`) |
 | 2026-12-16 | `cpp_rel_dag` (C++17 OpenMP) | 39,571 | - | - | 200/200 practice valid (`-49.8%` vs baseline, `-556` vs `cpp_dict_beam`, `7.48x` LB, `138.8s`) |
-| 2026-12-17 | `cpp_growing_pool` (C++17 OpenMP) | 35,468 | - | - | 200/200 practice valid (`-55.0%` vs baseline, `-4,659` vs `cpp_dict_beam`, `-4,103` vs `cpp_rel_dag`, `6.71x` LB, `176.4s`) |
+| 2026-12-17 | `cpp_growing_pool` (C++17 OpenMP) | 35,468 | 174,027 | - | 200/200 practice (`176.4s`, `6.71x` LB) & 1,000/1,000 puzzles valid (`174,027` merged) |
+| 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | - | - | 200/200 practice valid (`-56.6%` vs baseline, `-1,300` vs `cpp_growing_pool`, merged `34,146`, `6.46x` LB, `136.7s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -56,3 +57,9 @@
 - Verified `200/200` valid on `data/practice_puzzles.csv` in `176.35s` (max `338` ops, max `4,943` bytes): total instructions dropped to **`35,468`** (`-55.0%` vs baseline `78,755`, **`-4,659`** vs `cpp_dict_beam`'s `40,127`, **`-4,103`** vs `cpp_rel_dag`'s `39,571`, `6.71x` LB; beats `cpp_rel_dag` on `183/200` puzzles, `17` ties, `0` losses).
 - Per-family vs `baseline` / `cpp_dict_beam` / `cpp_rel_dag`: `independent` `25,203 / 12,510 / 12,555 -> 11,809`, `mixed` `22,742 / 11,665 / 11,703 -> 10,427`, `multiplicative` `10,567 / 5,941 / 5,866 -> 4,890`, `shared` `20,158 / 9,953 / 9,397 -> 8,292`, `tiny` `85 / 58 / 50 -> 50`; spot checks: `practice_0001` `151`, `practice_0002` `265`, `practice_0004` `125`, `scored_0051` `335`.
 - Added `tests/test_cpp_growing_pool.py` and verified `.venv\Scripts\python.exe -m pytest`: **`57/57` passed** (`64.43s`).
+
+## Solver #4: `cpp_pool_r2` (2026-12-17)
+- Implemented OpenMP-parallel C++17 solver (`src/cpp/pool_r2_solver.cpp` -> `bin/pool_r2_solver.exe`) extending the 46+2 growing register pool with a 524,288-slot epoch-stamped flat `R2` hash table (`262,144` cap + 256 KB 3-bit blocked Bloom filter, zero stale-register invariant on eviction), `R3`/`R4` leaf terminals, unified `M in R1` 2/3/4/5-op jump scans, pairwise `P1 op P2 ± delta` linking, least-squares latent-base `H` discovery/injection, target-aware pool eviction, and verified post-pass backward DCE; added `CppPoolR2Solver` (`src/solvers/cpp_pool_r2.py`) and registered `cpp_pool_r2`.
+- Verified `200/200` valid on `data/practice_puzzles.csv` in `136.66s` (max `333` ops, max `4,877` bytes): total instructions dropped to **`34,168`** (`-56.6%` vs baseline `78,755`, **`-1,300`** vs `cpp_growing_pool`'s `35,468`, `6.46x` LB; `169W/22T/9L` vs `cpp_growing_pool`; merged `cpp_growing_pool + cpp_pool_r2` = **`34,146`**, `-1,322`).
+- Per-family vs `cpp_growing_pool`: `shared` `8,292 -> 7,788` (`-504`), `mixed` `10,427 -> 10,048` (`-379`), `independent` `11,809 -> 11,515` (`-294`), `multiplicative` `4,890 -> 4,767` (`-123`), `tiny` `50 -> 50`; spot checks: `practice_0001` `143` (`-8`), `practice_0002` `252` (`-13`), `practice_0004` `121` (`-4`), `practice_0005` `223` (`-7`), `scored_0051` `333` (`-2`).
+- Added `tests/test_cpp_pool_r2.py` and verified `.venv\Scripts\python.exe -m pytest`: **`64/64` passed** (`93.04s`).
