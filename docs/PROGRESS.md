@@ -4,7 +4,7 @@
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
 - **Best Local Score:** **388,183** (1,000/1,000 valid, max 730 instructions, max 10,818 bytes; `sample_submission.csv` = 1,490,379)
 - **Best Kaggle LB:** **388,183** (ref `59496082`, `SubmissionStatus.COMPLETE` — local `verifier.py` matches Kaggle scoring)
-- **Tests:** 49/49 `pytest` passed
+- **Tests:** 57/57 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -23,6 +23,7 @@
 | 2026-12-07 | `baseline` (radix Horner) | 78,755 | 388,183 | 388,183 | Verified exact parity between local `verifier.py` and Kaggle LB |
 | 2026-12-16 | `cpp_dict_beam` (C++17 OpenMP) | 40,127 | - | - | 200/200 practice valid (`-49.0%` vs baseline, `7.59x` LB, `130.6s`) |
 | 2026-12-16 | `cpp_rel_dag` (C++17 OpenMP) | 39,571 | - | - | 200/200 practice valid (`-49.8%` vs baseline, `-556` vs `cpp_dict_beam`, `7.48x` LB, `138.8s`) |
+| 2026-12-17 | `cpp_growing_pool` (C++17 OpenMP) | 35,468 | - | - | 200/200 practice valid (`-55.0%` vs baseline, `-4,659` vs `cpp_dict_beam`, `-4,103` vs `cpp_rel_dag`, `6.71x` LB, `176.4s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -49,3 +50,9 @@
 - Verified `200/200` valid on `data/practice_puzzles.csv` in `138.78s` (max `363` ops, max `5,295` bytes): total instructions dropped to **`39,571`** (`-49.8%` vs baseline `78,755`, **`-556`** vs `cpp_dict_beam`'s `40,127`, `7.48x` LB).
 - Per-family vs `baseline` / `cpp_dict_beam`: `shared` `20,158 / 9,953 -> 9,397` (`-556` vs `cpp_dict_beam`), `multiplicative` `10,567 / 5,941 -> 5,866` (`-75`), `tiny` `85 / 58 -> 50` (`-8`), `mixed` `22,742 / 11,665 -> 11,703` (`+38`), `independent` `25,203 / 12,510 -> 12,555` (`+45`); spot checks: `practice_0001` `325 -> 175`, `practice_0002` `568 -> 293`, `practice_0004` `319 -> 153`.
 - Added `tests/test_cpp_rel_dag.py` and verified `.venv\Scripts\python.exe -m pytest`: **`49/49` passed** (`45.18s`).
+
+## Solver #3: `cpp_growing_pool` (2026-12-17)
+- Implemented OpenMP-parallel C++17 Growing Register Pool + Backward Beam + Direct Pool-Node Relation Linking solver (`src/cpp/growing_pool_solver.cpp` -> `bin/growing_pool_solver.exe`) with `__int128` safety, exact self-verifier, small seed sweep `K_seed in {6, 12, 18, 26}`, zero-waste harvesting of targets and intermediates into 46 pool registers with forward register renaming and medium-anchor-preserving replacement, incremental `R1`/Bloom/`TwoOp` bitmask/`ThreeOp` tables, backward beam (`beam_w=350`, `max_cost=18`, incl. `x*d<=vl` division trick), direct `P±delta`/`q*P±delta`/`(P/d)±delta`/Order A & B rational linking, ascending + greedy-cheapest-next target orderings, and exact tiny BFS/binary fallback; added `CppGrowingPoolSolver` (`src/solvers/cpp_growing_pool.py`) and registered `cpp_growing_pool`.
+- Verified `200/200` valid on `data/practice_puzzles.csv` in `176.35s` (max `338` ops, max `4,943` bytes): total instructions dropped to **`35,468`** (`-55.0%` vs baseline `78,755`, **`-4,659`** vs `cpp_dict_beam`'s `40,127`, **`-4,103`** vs `cpp_rel_dag`'s `39,571`, `6.71x` LB; beats `cpp_rel_dag` on `183/200` puzzles, `17` ties, `0` losses).
+- Per-family vs `baseline` / `cpp_dict_beam` / `cpp_rel_dag`: `independent` `25,203 / 12,510 / 12,555 -> 11,809`, `mixed` `22,742 / 11,665 / 11,703 -> 10,427`, `multiplicative` `10,567 / 5,941 / 5,866 -> 4,890`, `shared` `20,158 / 9,953 / 9,397 -> 8,292`, `tiny` `85 / 58 / 50 -> 50`; spot checks: `practice_0001` `151`, `practice_0002` `265`, `practice_0004` `125`, `scored_0051` `335`.
+- Added `tests/test_cpp_growing_pool.py` and verified `.venv\Scripts\python.exe -m pytest`: **`57/57` passed** (`64.43s`).

@@ -5,6 +5,7 @@ from __future__ import annotations
 from src.solvers.base import BaseSolver
 from src.solvers.baseline import BaselineSolver
 from src.solvers.cpp_dict_beam import CppDictBeamSolver
+from src.solvers.cpp_growing_pool import CppGrowingPoolSolver
 from src.solvers.cpp_rel_dag import CppRelDagSolver
 from src.solvers.search_template import (
     BeamSearchSolverTemplate,
@@ -16,6 +17,7 @@ SOLVER_REGISTRY: dict[str, type[BaseSolver]] = {
     "baseline": BaselineSolver,
     "beam_template": BeamSearchSolverTemplate,
     "cpp_dict_beam": CppDictBeamSolver,
+    "cpp_growing_pool": CppGrowingPoolSolver,
     "cpp_rel_dag": CppRelDagSolver,
     "dp_template": DPChainSolverTemplate,
 }
@@ -34,6 +36,7 @@ __all__ = [
     "BaselineSolver",
     "BeamSearchSolverTemplate",
     "CppDictBeamSolver",
+    "CppGrowingPoolSolver",
     "CppRelDagSolver",
     "CppSolverAdapter",
     "DPChainSolverTemplate",
