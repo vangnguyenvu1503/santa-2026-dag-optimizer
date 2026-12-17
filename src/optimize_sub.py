@@ -1,0 +1,488 @@
+"""CLI & Python API for the OpenMP C++17 Timeline LNS + Peephole + CSE Post-Optimizer."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from src.merger import (
+    DEFAULT_BEST_CSV,
+    load_submission_csv,
+    merge_programs,
+    write_submission_csv_atomic,
+)
+from src.solvers.base import Program
+from src.verifier import (
+    Puzzle,
+    load_puzzles,
+    serialize_program,
+    verify_program,
+    verify_submission_csv,
+)
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_BINARY_NAME = "lns_optimizer.exe" if sys.platform == "win32" else "lns_optimizer"
+DEFAULT_BINARY_PATH = REPO_ROOT / "bin" / DEFAULT_BINARY_NAME
+MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
+
+
+def _build_subprocess_env() -> dict[str, str]:
+    """Ensure MSYS2 UCRT64 runtime DLLs (e.g. libgomp) are discoverable on Windows."""
+    env = os.environ.copy()
+    if sys.platform == "win32" and MSYS2_UCRT64_BIN.is_dir():
+        cur_path = env.get("PATH", "")
+        ucrt_str = str(MSYS2_UCRT64_BIN)
+        if ucrt_str.lower() not in cur_path.lower():
+            env["PATH"] = f"{ucrt_str};{cur_path}" if cur_path else ucrt_str
+    return env
+
+
+def _parse_program_value(raw: str | Program) -> Program:
+    if isinstance(raw, str):
+        parsed = json.loads(raw)
+        if not isinstance(parsed, list):
+            raise ValueError(f"Expected JSON array for program, got {type(parsed).__name__}")
+        return parsed
+    return list(raw)
+
+
+def optimize_programs(
+    puzzles: Sequence[Puzzle],
+    programs: Sequence[Program | str],
+    *,
+    rounds: int = 6,
+    time_per_puzzle: float = 8.0,
+    beam_w: int = 500,
+    checkpoints: int = 16,
+    pair_limit: int = 12,
+    extra_args: Sequence[str] = (),
+    binary_path: str | Path | None = None,
+    timeout_sec: float | None = None,
+) -> list[Program]:
+    """Post-optimize a batch of valid programs with strict monotonicity & verification.
+
+    Every output program is verified with `src.verifier.verify_program` and only replaces
+    the input program if it is valid AND strictly shorter (`new_len < old_len`).
+    """
+    if len(puzzles) != len(programs):
+        raise ValueError(
+            f"Length mismatch: {len(puzzles)} puzzle(s) vs {len(programs)} program(s)."
+        )
+    if not puzzles:
+        return []
+
+    bin_path = Path(binary_path) if binary_path is not None else DEFAULT_BINARY_PATH
+    if not bin_path.exists():
+        raise FileNotFoundError(
+            f"C++ LNS optimizer binary not found at {bin_path}. "
+            "Compile src/cpp/lns_optimizer.cpp with g++ -std=c++17 -O3 -march=native -fopenmp."
+        )
+
+    parsed_inputs: list[Program] = [_parse_program_value(p) for p in programs]
+    lines: list[str] = []
+    for puzzle, prog in zip(puzzles, parsed_inputs):
+        payload: dict[str, Any] = {
+            "id": puzzle.id,
+            "starting_values": list(puzzle.starting_values),
+            "targets": list(puzzle.targets),
+            "value_limit": puzzle.value_limit,
+            "registers": puzzle.registers,
+            "program": prog,
+        }
+        lines.append(json.dumps(payload, separators=(",", ":")))
+    stdin_text = "\n".join(lines) + "\n"
+
+    cmd = [
+        str(bin_path),
+        "--rounds",
+        str(rounds),
+        "--time-per-puzzle",
+        f"{time_per_puzzle:.4f}",
+        "--beam-w",
+        str(beam_w),
+        "--checkpoints",
+        str(checkpoints),
+        "--pair-limit",
+        str(pair_limit),
+        *extra_args,
+    ]
+
+    if timeout_sec is None:
+        # Generous upper bound accounting for serial or parallel execution.
+        timeout_sec = max(120.0, len(puzzles) * max(1.0, time_per_puzzle) * 2.0 + 60.0)
+
+    proc = subprocess.run(
+        cmd,
+        input=stdin_text,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        env=_build_subprocess_env(),
+        timeout=timeout_sec,
+        check=False,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"C++ LNS optimizer exited with code {proc.returncode}: {proc.stderr.strip()}"
+        )
+
+    out_lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    if len(out_lines) != len(puzzles):
+        raise RuntimeError(
+            f"C++ LNS optimizer returned {len(out_lines)} line(s) for {len(puzzles)} puzzle(s)."
+        )
+
+    optimized: list[Program] = []
+    for puzzle, orig_prog, raw_line in zip(puzzles, parsed_inputs, out_lines):
+        rec = json.loads(raw_line)
+        if rec.get("id") != puzzle.id:
+            raise RuntimeError(
+                f"LNS optimizer output ID mismatch: expected {puzzle.id!r}, got {rec.get('id')!r}"
+            )
+        cand: Program = rec["program"]
+        orig_res = verify_program(puzzle, orig_prog)
+        cand_res = verify_program(puzzle, cand)
+        if cand_res.valid and (
+            not orig_res.valid or cand_res.instruction_count < orig_res.instruction_count
+        ):
+            optimized.append(cand)
+        else:
+            optimized.append(orig_prog)
+    return optimized
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Post-optimize any valid Santa 2026 submission CSV with OpenMP Timeline LNS "
+            "(Destroy-and-Repair) + Peephole + SSA CSE."
+        )
+    )
+    parser.add_argument(
+        "--input",
+        "-i",
+        default=str(DEFAULT_BEST_CSV),
+        help="Input submission CSV to optimize (default: submissions/best_merged.csv).",
+    )
+    parser.add_argument(
+        "--puzzles",
+        "-p",
+        default="data/puzzles.csv",
+        help="Path to puzzles CSV (default: data/puzzles.csv).",
+    )
+    parser.add_argument(
+        "--rounds",
+        type=int,
+        default=6,
+        help="Maximum Pass 2 LNS rounds per puzzle (default: 6).",
+    )
+    parser.add_argument(
+        "--time-per-puzzle",
+        type=float,
+        default=8.0,
+        help="Wall-clock time budget in seconds per puzzle (default: 8.0).",
+    )
+    parser.add_argument(
+        "--beam-w",
+        type=int,
+        default=500,
+        help="Backward beam width for repair search (default: 500).",
+    )
+    parser.add_argument(
+        "--checkpoints",
+        type=int,
+        default=16,
+        help="Max timeline checkpoints per target in Pass 2 (default: 16).",
+    )
+    parser.add_argument(
+        "--pair-limit",
+        type=int,
+        default=12,
+        help="Max target pairs in Pass 3 pair-target repair (default: 12).",
+    )
+    parser.add_argument(
+        "--top-k",
+        type=int,
+        default=None,
+        help="Optional: optimize only the K longest puzzles (leaving others unchanged).",
+    )
+    parser.add_argument(
+        "--ids",
+        default=None,
+        help="Optional comma-separated puzzle IDs to optimize (leaving others unchanged).",
+    )
+    parser.add_argument(
+        "--out",
+        default=None,
+        help="Optional output CSV path (default: runs/<run_id>/submission.csv).",
+    )
+    parser.add_argument(
+        "--runs-dir",
+        default="runs",
+        help="Directory for experiment logs and artifacts (default: runs).",
+    )
+    parser.add_argument(
+        "--merge",
+        action="store_true",
+        help="Atomically merge verified strictly shorter programs into --best.",
+    )
+    parser.add_argument(
+        "--best",
+        default=str(DEFAULT_BEST_CSV),
+        help="Path to best merged submission CSV for --merge (default: submissions/best_merged.csv).",
+    )
+    parser.add_argument(
+        "--binary",
+        default=str(DEFAULT_BINARY_PATH),
+        help="Path to compiled lns_optimizer binary.",
+    )
+    return parser
+
+
+def _write_csv(path: Path, rows: Sequence[tuple[str, str]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as f:
+        writer = csv.writer(f, lineterminator="\n")
+        writer.writerow(["id", "program"])
+        writer.writerows(rows)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = _build_arg_parser().parse_args(argv)
+    all_puzzles = load_puzzles(args.puzzles)
+    puzzle_by_id = {p.id: p for p in all_puzzles}
+    raw_input_sub = load_submission_csv(args.input)
+
+    # Verify all input puzzles exist and are valid.
+    input_counts: dict[str, int] = {}
+    for p in all_puzzles:
+        if p.id not in raw_input_sub:
+            print(f"ERROR: Input CSV {args.input} is missing puzzle {p.id!r}.", file=sys.stderr)
+            return 1
+        res = verify_program(p, raw_input_sub[p.id])
+        if not res.valid:
+            print(
+                f"ERROR: Input CSV {args.input} has invalid program for {p.id}: {res.error}",
+                file=sys.stderr,
+            )
+            return 1
+        input_counts[p.id] = res.instruction_count
+
+    # Select target subset for optimization.
+    selected: list[Puzzle] = list(all_puzzles)
+    if args.ids:
+        wanted = {tok.strip() for tok in args.ids.split(",") if tok.strip()}
+        missing = sorted(wanted - set(puzzle_by_id.keys()))
+        if missing:
+            raise ValueError(f"Requested puzzle ID(s) not found: {missing}")
+        selected = [p for p in selected if p.id in wanted]
+    if args.top_k is not None:
+        if args.top_k < 1:
+            raise ValueError("--top-k must be >= 1")
+        selected = sorted(selected, key=lambda p: (-input_counts[p.id], p.id))[: args.top_k]
+
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    run_id = f"{timestamp}_lns_opt"
+    runs_dir = Path(args.runs_dir)
+    run_dir = runs_dir / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+
+    t0 = time.perf_counter()
+    selected_in_progs = [raw_input_sub[p.id] for p in selected]
+    opt_progs = optimize_programs(
+        selected,
+        selected_in_progs,
+        rounds=args.rounds,
+        time_per_puzzle=args.time_per_puzzle,
+        beam_w=args.beam_w,
+        checkpoints=args.checkpoints,
+        pair_limit=args.pair_limit,
+        binary_path=args.binary,
+    )
+    elapsed_sec = time.perf_counter() - t0
+
+    # Assemble full output submission mapping (keeping unselected puzzles unchanged).
+    out_serialized: dict[str, str] = dict(raw_input_sub)
+    improved_list: list[tuple[str, int, int]] = []
+    per_puzzle_stats: dict[str, dict[str, Any]] = {}
+
+    for puzzle, new_prog in zip(selected, opt_progs):
+        old_len = input_counts[puzzle.id]
+        cand_str = serialize_program(new_prog)
+        res = verify_program(puzzle, cand_str)
+        if res.valid and res.instruction_count < old_len:
+            out_serialized[puzzle.id] = cand_str
+            new_len = res.instruction_count
+            improved_list.append((puzzle.id, old_len, new_len))
+        else:
+            new_len = old_len
+        per_puzzle_stats[puzzle.id] = {
+            "old_instructions": old_len,
+            "new_instructions": new_len,
+            "saved": old_len - new_len,
+            "family": puzzle.family,
+        }
+
+    out_csv = Path(args.out) if args.out else run_dir / "submission.csv"
+    write_submission_csv_atomic(
+        out_csv,
+        [p.id for p in all_puzzles],
+        out_serialized,
+        puzzles_csv=args.puzzles,
+    )
+
+    # Full end-to-end verification of written CSV.
+    report = verify_submission_csv(args.puzzles, out_csv)
+    if not report.valid:
+        print(f"ERROR: Output CSV failed verification: {report.errors[:5]}", file=sys.stderr)
+        return 1
+
+    old_total = sum(input_counts.values())
+    new_total = report.total_instructions
+    total_saved = old_total - new_total
+    final_counts = [report.per_puzzle_counts[p.id] for p in all_puzzles]
+
+    # Per-family breakdown (when family column is present, e.g. practice_puzzles.csv).
+    family_stats: dict[str, dict[str, int]] = {}
+    if any(p.family for p in all_puzzles):
+        fam_agg: dict[str, list[int]] = defaultdict(lambda: [0, 0, 0, 0])  # old, new, improved, n
+        for p in all_puzzles:
+            fam = p.family or "unknown"
+            ol = input_counts[p.id]
+            nl = report.per_puzzle_counts[p.id]
+            fam_agg[fam][0] += ol
+            fam_agg[fam][1] += nl
+            fam_agg[fam][2] += 1 if nl < ol else 0
+            fam_agg[fam][3] += 1
+        for fam in sorted(fam_agg.keys()):
+            ol, nl, imp, cnt = fam_agg[fam]
+            family_stats[fam] = {
+                "puzzles": cnt,
+                "old_instructions": ol,
+                "new_instructions": nl,
+                "saved": ol - nl,
+                "improved_count": imp,
+            }
+
+    summary: dict[str, Any] = {
+        "run_id": run_id,
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "solver": "lns_optimizer",
+        "input_csv": str(args.input),
+        "puzzles_csv": str(args.puzzles),
+        "num_selected": len(selected),
+        "is_full_dataset": len(selected) == len(all_puzzles),
+        "num_valid": report.num_valid,
+        "num_invalid": report.num_invalid,
+        "old_total_instructions": old_total,
+        "total_instructions": new_total,
+        "total_saved": total_saved,
+        "improved_count": len(improved_list),
+        "mean_instructions": round(statistics.mean(final_counts), 2) if final_counts else 0.0,
+        "median_instructions": round(statistics.median(final_counts), 2) if final_counts else 0.0,
+        "min_instructions": min(final_counts) if final_counts else 0,
+        "max_instructions": report.max_instructions,
+        "max_bytes": report.max_bytes,
+        "elapsed_sec": round(elapsed_sec, 3),
+        "params": {
+            "rounds": args.rounds,
+            "time_per_puzzle": args.time_per_puzzle,
+            "beam_w": args.beam_w,
+            "checkpoints": args.checkpoints,
+            "pair_limit": args.pair_limit,
+            "top_k": args.top_k,
+        },
+        "submission_csv": str(out_csv),
+    }
+    if family_stats:
+        summary["per_family"] = family_stats
+
+    merge_summary: dict[str, Any] | None = None
+    if args.merge:
+        merge_report = merge_programs(
+            puzzles_csv=args.puzzles,
+            candidate_programs=out_serialized,
+            best_csv=args.best,
+        )
+        merge_summary = {
+            "best_csv": str(merge_report.best_csv),
+            "bootstrapped": merge_report.bootstrapped,
+            "improved_count": merge_report.improved_count,
+            "total_saved": merge_report.total_saved,
+            "old_total": merge_report.old_total,
+            "new_total": merge_report.new_total,
+            "skipped_invalid": merge_report.skipped_invalid,
+            "skipped_not_shorter": merge_report.skipped_not_shorter,
+            "wrote_file": merge_report.wrote_file,
+        }
+        summary["merge"] = merge_summary
+
+    stats_payload = {
+        "summary": summary,
+        "top_improvements": [
+            {"id": pid, "old": ol, "new": nl, "saved": ol - nl}
+            for pid, ol, nl in sorted(improved_list, key=lambda x: -(x[1] - x[2]))[:50]
+        ],
+        "per_puzzle": per_puzzle_stats,
+    }
+    stats_path = run_dir / "stats.json"
+    stats_path.write_text(json.dumps(stats_payload, indent=2), encoding="utf-8")
+
+    history_path = runs_dir / "history.jsonl"
+    history_path.parent.mkdir(parents=True, exist_ok=True)
+    with history_path.open("a", encoding="utf-8") as hf:
+        hf.write(json.dumps(summary) + "\n")
+
+    print(f"Run ID: {run_id}")
+    print(f"Input: {args.input} | Verified: {report.num_valid}/{report.num_puzzles} valid")
+    print(
+        f"Score: {old_total:,} -> {new_total:,} "
+        f"(saved {total_saved:,} across {len(improved_list)}/{len(selected)} selected puzzles)"
+    )
+    print(
+        f"Stats: mean={summary['mean_instructions']}, median={summary['median_instructions']}, "
+        f"min={summary['min_instructions']}, max={report.max_instructions} ops, "
+        f"max_bytes={report.max_bytes:,}, elapsed={elapsed_sec:.2f}s"
+    )
+    if family_stats:
+        print("Per-family breakdown:")
+        for fam, st in family_stats.items():
+            print(
+                f"  - {fam:15s}: {st['old_instructions']:6,} -> {st['new_instructions']:6,} "
+                f"(-{st['saved']:,}, {st['improved_count']}/{st['puzzles']} improved)"
+            )
+    if improved_list:
+        print("Top improvements:")
+        for pid, ol, nl in sorted(improved_list, key=lambda x: -(x[1] - x[2]))[:10]:
+            print(f"  - {pid}: {ol} -> {nl} (-{ol - nl})")
+    print(f"Saved submission: {out_csv}")
+    print(f"Saved stats: {stats_path}")
+
+    if merge_summary is not None:
+        if merge_summary["old_total"] is not None:
+            print(
+                f"Merged into {merge_summary['best_csv']}: "
+                f"{merge_summary['old_total']:,} -> {merge_summary['new_total']:,} "
+                f"(saved {merge_summary['total_saved']:,} across {merge_summary['improved_count']} puzzles)"
+            )
+        else:
+            print(
+                f"Bootstrapped {merge_summary['best_csv']}: score={merge_summary['new_total']:,}"
+            )
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

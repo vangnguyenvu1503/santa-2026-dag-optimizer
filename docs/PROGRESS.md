@@ -4,7 +4,7 @@
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
 - **Best Local Score:** **167,694** (1,000/1,000 valid in `submissions/best_merged.csv`, max 336 instructions, max 4,924 bytes; `sample_submission.csv` = 1,490,379)
 - **Best Kaggle LB:** **167,694** (verified local/LB parity matching `submissions/best_merged.csv` & `runs/history.jsonl` `20261217_023312_cpp_pool_r2` merge; earlier baseline ref `59496082` = `388,183`)
-- **Tests:** 80/80 `pytest` passed
+- **Tests:** 90/90 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -27,6 +27,7 @@
 | 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | 167,775 | 167,694 | 200/200 practice (`136.7s`, `6.46x` LB) & 1,000/1,000 puzzles valid (`425.4s`, merged `167,694`) |
 | 2026-12-17 | `cpp_factor_mitm` (C++17 OpenMP) | 33,986 | - | - | 200/200 practice valid (`-56.8%` vs baseline, `-182` vs `cpp_pool_r2`, merged `33,859`, `6.40x` LB, `135.1s`) |
 | 2026-12-17 | `cpp_hub_dag` (C++17 OpenMP) | 34,753 | - | - | 200/200 practice valid (`-55.9%` vs baseline, 4-way merged `33,819` `-40` vs 3-way, `21/200` strict wins, `151.9s`) |
+| 2026-12-17 | `lns_optimizer` (post-opt on 4-way merge) | 32,921 | - | - | 200/200 practice valid (`-58.2%` vs baseline, **`-898`** vs 4-way merged `33,819`, `177/200` improved, `6.23x` LB, `105.9s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -77,3 +78,9 @@
 - Verified `200/200` valid on `data/practice_puzzles.csv` in `151.86s` (max `334` ops, max `4,891` bytes): standalone **`34,753`** (`-55.9%` vs baseline `78,755`, `-715` vs `cpp_growing_pool`, `+767` vs `cpp_factor_mitm`'s `33,986`, `6.57x` LB, `33W/33T/134L` vs `cpp_factor_mitm`); 4-way practice merge (`cpp_growing_pool + cpp_pool_r2 + cpp_factor_mitm + cpp_hub_dag`) dropped **`33,859 -> 33,819`** (`-40` ops, strictly winning `21/200` puzzles).
 - Per-family vs `cpp_factor_mitm` (and 4-way merged vs 3-way): `multiplicative` `4,758 -> 4,803` (`+45`, merged `4,714`, `-14`, 8 wins), `shared` `7,717 -> 8,115` (`+398`, merged `7,664`, `-13`, 5 wins), `mixed` `9,970 -> 10,182` (`+212`, merged `9,940`, `-9`, 6 wins), `independent` `11,491 -> 11,603` (`+112`, merged `11,451`, `-4`, 2 wins), `tiny` `50 -> 50`; spot checks: `practice_0001` `144`, `practice_0002` `257`, `practice_0004` `127`, `practice_0005` `229`, `scored_0051` `331`.
 - Added `tests/test_cpp_hub_dag.py` (incl. explicit synthetic multi-target hub test verifying hub firing, hub materialization, and `>= 15` op savings) and verified `.venv\Scripts\python.exe -m pytest`: **`80/80` passed** (`73.75s`).
+
+## Post-Optimizer: `lns_optimizer` (2026-12-17)
+- Implemented composable OpenMP-parallel C++17 Timeline LNS (Destroy-and-Repair) + Peephole + SSA CSE post-optimizer (`src/cpp/lns_optimizer.cpp` -> `bin/lns_optimizer.exe`) with `__int128` safety, strict monotonicity & self-verification, Pass 1 (live-reg/SSA CSE + DCE + lazy-eviction repacking + 2-to-1/3-to-2 peephole), Pass 2 (multi-round single-target timeline destroy-and-repair across `<= 16` `live_across`-safe checkpoints + in-place exclusive cone repair using `R1`–`R4`, pool-node links, bounded Pollard's Rho divisor jumps, balanced tree splits, and `beam_w=500`), Pass 3 (pair-target destroy-and-repair with intermediate harvesting & GCD hub repair), and `src/optimize_sub.py` CLI (`--top-k`, `--merge`, `runs/history.jsonl`).
+- Verified `200/200` valid on 4-way merged `data/practice_puzzles.csv` (`33,819`, `runs/20261217_052142_lns_opt/submission.csv`) in `105.86s` (`--rounds 6 --time-per-puzzle 10.0`, max `326` ops, max `4,735` bytes): total dropped **`33,819 -> 32,921`** (**`-898`** ops, `-58.2%` vs baseline `78,755`, **`6.23x` LB**, strictly improving **`177/200`** puzzles; top drops: `practice_0019` `-28`, `practice_0133` `-21`, `practice_0088` `-18`).
+- Per-family savings vs 4-way merge: `shared` `7,664 -> 7,298` (`-366`, 48/51), `independent` `11,451 -> 11,249` (`-202`, 45/45), `mixed` `9,940 -> 9,768` (`-172`, 45/48), `multiplicative` `4,714 -> 4,556` (`-158`, 39/40), `tiny` `50 -> 50` (0/16); spot checks: `practice_0001` `139` (`-4`), `practice_0002` `250` (`-2`), `practice_0004` `113` (`-4`), `practice_0005` `217` (`-2`).
+- Added `tests/test_lns_optimizer.py` (CSE, SSA CSE, DCE, 2-to-1/3-to-2 peephole, interior/cone timeline splice `live_across` safety, pair-target repair, edge cases, CLI `--top-k`/`--merge`) and verified `.venv\Scripts\python.exe -m pytest`: **`90/90` passed** (`82.38s`).
