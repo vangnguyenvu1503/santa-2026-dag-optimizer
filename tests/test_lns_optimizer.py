@@ -295,6 +295,7 @@ class TestOptimizeSubCli:
         out_csv = tmp_path / "out_sub.csv"
 
         rc = optimize_sub_main([
+            "--engine", "v1",
             "--input", str(input_csv),
             "--puzzles", str(puzzles_csv),
             "--rounds", "2",

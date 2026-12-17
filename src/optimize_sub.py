@@ -34,6 +34,8 @@ from src.verifier import (
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BINARY_NAME = "lns_optimizer.exe" if sys.platform == "win32" else "lns_optimizer"
 DEFAULT_BINARY_PATH = REPO_ROOT / "bin" / DEFAULT_BINARY_NAME
+V2_BINARY_NAME = "lns_v2_optimizer.exe" if sys.platform == "win32" else "lns_v2_optimizer"
+V2_BINARY_PATH = REPO_ROOT / "bin" / V2_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -61,11 +63,14 @@ def optimize_programs(
     puzzles: Sequence[Puzzle],
     programs: Sequence[Program | str],
     *,
-    rounds: int = 6,
-    time_per_puzzle: float = 8.0,
-    beam_w: int = 500,
-    checkpoints: int = 16,
-    pair_limit: int = 12,
+    engine: str = "v1",
+    rounds: int | None = None,
+    time_per_puzzle: float | None = None,
+    beam_w: int | None = None,
+    checkpoints: int | None = None,
+    pair_limit: int | None = None,
+    cluster_limit: int | None = None,
+    seed: int | None = None,
     extra_args: Sequence[str] = (),
     binary_path: str | Path | None = None,
     timeout_sec: float | None = None,
@@ -75,6 +80,8 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
+    if engine not in ("v1", "v2"):
+        raise ValueError(f"Unsupported engine {engine!r}; expected 'v1' or 'v2'.")
     if len(puzzles) != len(programs):
         raise ValueError(
             f"Length mismatch: {len(puzzles)} puzzle(s) vs {len(programs)} program(s)."
@@ -82,11 +89,24 @@ def optimize_programs(
     if not puzzles:
         return []
 
-    bin_path = Path(binary_path) if binary_path is not None else DEFAULT_BINARY_PATH
+    is_v2 = engine == "v2"
+    eff_rounds = rounds if rounds is not None else (8 if is_v2 else 6)
+    eff_tpp = time_per_puzzle if time_per_puzzle is not None else (10.0 if is_v2 else 8.0)
+    eff_beam_w = beam_w if beam_w is not None else (700 if is_v2 else 500)
+    eff_checkpoints = checkpoints if checkpoints is not None else (20 if is_v2 else 16)
+    eff_cluster_limit = (
+        cluster_limit
+        if cluster_limit is not None
+        else (pair_limit if pair_limit is not None else (24 if is_v2 else 12))
+    )
+
+    default_bin = V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH
+    bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
+        src_cpp = "src/cpp/lns_v2_optimizer.cpp" if is_v2 else "src/cpp/lns_optimizer.cpp"
         raise FileNotFoundError(
             f"C++ LNS optimizer binary not found at {bin_path}. "
-            "Compile src/cpp/lns_optimizer.cpp with g++ -std=c++17 -O3 -march=native -fopenmp."
+            f"Compile {src_cpp} with g++ -std=c++17 -O3 -march=native -fopenmp."
         )
 
     parsed_inputs: list[Program] = [_parse_program_value(p) for p in programs]
@@ -106,21 +126,23 @@ def optimize_programs(
     cmd = [
         str(bin_path),
         "--rounds",
-        str(rounds),
+        str(eff_rounds),
         "--time-per-puzzle",
-        f"{time_per_puzzle:.4f}",
+        f"{eff_tpp:.4f}",
         "--beam-w",
-        str(beam_w),
+        str(eff_beam_w),
         "--checkpoints",
-        str(checkpoints),
-        "--pair-limit",
-        str(pair_limit),
-        *extra_args,
+        str(eff_checkpoints),
+        "--cluster-limit" if is_v2 else "--pair-limit",
+        str(eff_cluster_limit),
     ]
+    if is_v2 and seed is not None:
+        cmd.extend(["--seed", str(seed)])
+    cmd.extend(extra_args)
 
     if timeout_sec is None:
         # Generous upper bound accounting for serial or parallel execution.
-        timeout_sec = max(120.0, len(puzzles) * max(1.0, time_per_puzzle) * 2.0 + 60.0)
+        timeout_sec = max(120.0, len(puzzles) * max(1.0, eff_tpp) * 2.0 + 60.0)
 
     proc = subprocess.run(
         cmd,
@@ -182,34 +204,52 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Path to puzzles CSV (default: data/puzzles.csv).",
     )
     parser.add_argument(
+        "--engine",
+        choices=("v1", "v2"),
+        default="v2",
+        help="LNS optimizer engine: 'v2' (default, SSA resched + shared-node + clusters) or 'v1'.",
+    )
+    parser.add_argument(
         "--rounds",
         type=int,
-        default=6,
-        help="Maximum Pass 2 LNS rounds per puzzle (default: 6).",
+        default=None,
+        help="Maximum LNS rounds per puzzle (default: 8 for v2, 6 for v1).",
     )
     parser.add_argument(
         "--time-per-puzzle",
         type=float,
-        default=8.0,
-        help="Wall-clock time budget in seconds per puzzle (default: 8.0).",
+        default=None,
+        help="Wall-clock time budget in seconds per puzzle (default: 10.0 for v2, 8.0 for v1).",
     )
     parser.add_argument(
         "--beam-w",
         type=int,
-        default=500,
-        help="Backward beam width for repair search (default: 500).",
+        default=None,
+        help="Backward beam width for repair search (default: 700 for v2, 500 for v1).",
     )
     parser.add_argument(
         "--checkpoints",
         type=int,
-        default=16,
-        help="Max timeline checkpoints per target in Pass 2 (default: 16).",
+        default=None,
+        help="Max timeline checkpoints per target (default: 20 for v2, 16 for v1).",
     )
     parser.add_argument(
         "--pair-limit",
         type=int,
-        default=12,
-        help="Max target pairs in Pass 3 pair-target repair (default: 12).",
+        default=None,
+        help="Max target pairs (v1) or alias for --cluster-limit (v2).",
+    )
+    parser.add_argument(
+        "--cluster-limit",
+        type=int,
+        default=None,
+        help="Max multi-target clusters in Pass 4 for v2 (default: 24).",
+    )
+    parser.add_argument(
+        "--seed",
+        type=int,
+        default=None,
+        help="Optional deterministic PRNG seed for v2 random cluster neighborhoods.",
     )
     parser.add_argument(
         "--top-k",
@@ -244,8 +284,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--binary",
-        default=str(DEFAULT_BINARY_PATH),
-        help="Path to compiled lns_optimizer binary.",
+        default=None,
+        help="Optional explicit path to compiled LNS optimizer binary.",
     )
     return parser
 
@@ -292,8 +332,19 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise ValueError("--top-k must be >= 1")
         selected = sorted(selected, key=lambda p: (-input_counts[p.id], p.id))[: args.top_k]
 
+    is_v2 = args.engine == "v2"
+    eff_rounds = args.rounds if args.rounds is not None else (8 if is_v2 else 6)
+    eff_tpp = args.time_per_puzzle if args.time_per_puzzle is not None else (10.0 if is_v2 else 8.0)
+    eff_beam_w = args.beam_w if args.beam_w is not None else (700 if is_v2 else 500)
+    eff_checkpoints = args.checkpoints if args.checkpoints is not None else (20 if is_v2 else 16)
+    eff_cluster_limit = (
+        args.cluster_limit
+        if args.cluster_limit is not None
+        else (args.pair_limit if args.pair_limit is not None else (24 if is_v2 else 12))
+    )
+
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    run_id = f"{timestamp}_lns_opt"
+    run_id = f"{timestamp}_lns_v2_opt" if is_v2 else f"{timestamp}_lns_opt"
     runs_dir = Path(args.runs_dir)
     run_dir = runs_dir / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -303,11 +354,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     opt_progs = optimize_programs(
         selected,
         selected_in_progs,
-        rounds=args.rounds,
-        time_per_puzzle=args.time_per_puzzle,
-        beam_w=args.beam_w,
-        checkpoints=args.checkpoints,
-        pair_limit=args.pair_limit,
+        engine=args.engine,
+        rounds=eff_rounds,
+        time_per_puzzle=eff_tpp,
+        beam_w=eff_beam_w,
+        checkpoints=eff_checkpoints,
+        pair_limit=eff_cluster_limit,
+        cluster_limit=eff_cluster_limit,
+        seed=args.seed,
         binary_path=args.binary,
     )
     elapsed_sec = time.perf_counter() - t0
@@ -375,10 +429,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "improved_count": imp,
             }
 
+    params_dict: dict[str, Any] = {
+        "engine": args.engine,
+        "rounds": eff_rounds,
+        "time_per_puzzle": eff_tpp,
+        "beam_w": eff_beam_w,
+        "checkpoints": eff_checkpoints,
+        "top_k": args.top_k,
+    }
+    if is_v2:
+        params_dict["cluster_limit"] = eff_cluster_limit
+        if args.seed is not None:
+            params_dict["seed"] = args.seed
+    else:
+        params_dict["pair_limit"] = eff_cluster_limit
+
     summary: dict[str, Any] = {
         "run_id": run_id,
         "timestamp_utc": datetime.now(timezone.utc).isoformat(),
-        "solver": "lns_optimizer",
+        "solver": "lns_v2_optimizer" if is_v2 else "lns_optimizer",
         "input_csv": str(args.input),
         "puzzles_csv": str(args.puzzles),
         "num_selected": len(selected),
@@ -395,14 +464,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "max_instructions": report.max_instructions,
         "max_bytes": report.max_bytes,
         "elapsed_sec": round(elapsed_sec, 3),
-        "params": {
-            "rounds": args.rounds,
-            "time_per_puzzle": args.time_per_puzzle,
-            "beam_w": args.beam_w,
-            "checkpoints": args.checkpoints,
-            "pair_limit": args.pair_limit,
-            "top_k": args.top_k,
-        },
+        "params": params_dict,
         "submission_csv": str(out_csv),
     }
     if family_stats:

@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **167,694** (1,000/1,000 valid in `submissions/best_merged.csv`, max 336 instructions, max 4,924 bytes; `sample_submission.csv` = 1,490,379)
-- **Best Kaggle LB:** **167,694** (verified local/LB parity matching `submissions/best_merged.csv` & `runs/history.jsonl` `20261217_023312_cpp_pool_r2` merge; earlier baseline ref `59496082` = `388,183`)
-- **Tests:** 90/90 `pytest` passed
+- **Best Local Score:** **163,564** (1,000/1,000 valid in `submissions/best_merged.csv`, max 330 instructions, max 4,795 bytes; `sample_submission.csv` = 1,490,379)
+- **Best Kaggle LB:** **163,564** (verified local/LB parity matching `submissions/best_merged.csv` & `runs/history.jsonl` `20261217_052435_lns_opt` merge; earlier ref `167,694` / baseline `388,183`)
+- **Tests:** 99/99 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -27,7 +27,8 @@
 | 2026-12-17 | `cpp_pool_r2` (C++17 OpenMP) | 34,168 | 167,775 | 167,694 | 200/200 practice (`136.7s`, `6.46x` LB) & 1,000/1,000 puzzles valid (`425.4s`, merged `167,694`) |
 | 2026-12-17 | `cpp_factor_mitm` (C++17 OpenMP) | 33,986 | - | - | 200/200 practice valid (`-56.8%` vs baseline, `-182` vs `cpp_pool_r2`, merged `33,859`, `6.40x` LB, `135.1s`) |
 | 2026-12-17 | `cpp_hub_dag` (C++17 OpenMP) | 34,753 | - | - | 200/200 practice valid (`-55.9%` vs baseline, 4-way merged `33,819` `-40` vs 3-way, `21/200` strict wins, `151.9s`) |
-| 2026-12-17 | `lns_optimizer` (post-opt on 4-way merge) | 32,921 | - | - | 200/200 practice valid (`-58.2%` vs baseline, **`-898`** vs 4-way merged `33,819`, `177/200` improved, `6.23x` LB, `105.9s`) |
+| 2026-12-17 | `lns_optimizer` (post-opt v1) | 32,921 | 163,564 | 163,564 | 200/200 practice (`-898` vs 4-way merge `33,819`, `105.9s`) & 1,000/1,000 puzzles valid (`-4,130` vs `167,694`, `899/1,000` improved, `428.4s`) |
+| 2026-12-17 | `lns_v2_optimizer` (post-opt v2 on v1) | 32,724 | - | - | 200/200 practice valid (`-58.4%` vs baseline, **`-197`** additional vs v1 `32,921`, `103/200` improved, `6.19x` LB, `115.8s`) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -84,3 +85,9 @@
 - Verified `200/200` valid on 4-way merged `data/practice_puzzles.csv` (`33,819`, `runs/20261217_052142_lns_opt/submission.csv`) in `105.86s` (`--rounds 6 --time-per-puzzle 10.0`, max `326` ops, max `4,735` bytes): total dropped **`33,819 -> 32,921`** (**`-898`** ops, `-58.2%` vs baseline `78,755`, **`6.23x` LB**, strictly improving **`177/200`** puzzles; top drops: `practice_0019` `-28`, `practice_0133` `-21`, `practice_0088` `-18`).
 - Per-family savings vs 4-way merge: `shared` `7,664 -> 7,298` (`-366`, 48/51), `independent` `11,451 -> 11,249` (`-202`, 45/45), `mixed` `9,940 -> 9,768` (`-172`, 45/48), `multiplicative` `4,714 -> 4,556` (`-158`, 39/40), `tiny` `50 -> 50` (0/16); spot checks: `practice_0001` `139` (`-4`), `practice_0002` `250` (`-2`), `practice_0004` `113` (`-4`), `practice_0005` `217` (`-2`).
 - Added `tests/test_lns_optimizer.py` (CSE, SSA CSE, DCE, 2-to-1/3-to-2 peephole, interior/cone timeline splice `live_across` safety, pair-target repair, edge cases, CLI `--top-k`/`--merge`) and verified `.venv\Scripts\python.exe -m pytest`: **`90/90` passed** (`82.38s`).
+
+## Post-Optimizer v2: `lns_v2_optimizer` (2026-12-17)
+- Implemented OpenMP-parallel C++17 LNS v2 (`src/cpp/lns_v2_optimizer.cpp` -> `bin/lns_v2_optimizer.exe`) wired into `src/optimize_sub.py` via `--engine {v1,v2}` (default `v2`, keeping `v1` untouched): Pass 1 (Global SSA DAG extraction, enhanced CSE, min-dependency DCE, min-liveness topological rescheduling + 48-reg allocation, peephole), Pass 2 (Frozen Seed & Shared-Node Cone Elimination for `1 <= |AffectedTargets| <= 6`), Pass 3 (1M-slot `R2` + 512 KB blocked Bloom, non-pruned `x*d<=vl` exact-division trick, direct `A in R2` MITM scan for `T <= 2^48`, `beam_w=700`, `<=20` checkpoints + cone repair), and Pass 4 (multi-target cluster ruin-and-recreate `K=2..5` with greedy intermediate harvesting, asc/desc, and latent-base/near-GCD hub repair in an ILS loop).
+- Verified `200/200` valid on `runs/20261217_052142_lns_opt/submission.csv` (`32,921`, `runs/20261217_062226_lns_v2_opt/submission.csv`) in `115.80s` (`--rounds 8 --time-per-puzzle 10.0 --beam-w 700 --checkpoints 20 --cluster-limit 24`, max `325` ops, max `4,698` bytes): total dropped **`32,921 -> 32,724`** (**`-197`** additional ops on top of v1, `-58.4%` vs baseline `78,755`, **`6.19x` LB**, strictly improving **`103/200`** puzzles; top drops: `practice_0064` `-6`, `practice_0003`/`0017`/`0034`/`0088` `-5`).
+- Per-family additional savings vs v1 `32,921`: `mixed` `9,768 -> 9,701` (`-67`, 34/48), `shared` `7,298 -> 7,236` (`-62`, 29/51), `independent` `11,249 -> 11,204` (`-45`, 23/45), `multiplicative` `4,556 -> 4,533` (`-23`, 17/40), `tiny` `50 -> 50` (0/16); spot checks: `practice_0001` `138` (`-1`), `practice_0002` `249` (`-1`), `practice_0004` `112` (`-1`), `practice_0005` `217`.
+- Added `tests/test_lns_v2_optimizer.py` (SSA min-liveness rescheduling, frozen shared-seed elimination where v1 stalls, non-pruned exact-division trick, direct `A in R2` MITM, `K=4` cluster + latent-hub repair, edge cases, CLI `--engine v2`) and verified `.venv\Scripts\python.exe -m pytest`: **`99/99` passed** (`89.37s`).
