@@ -12,6 +12,7 @@ from src.solvers.cpp_hub_dag import CppHubDagSolver
 from src.solvers.cpp_pool_r2 import CppPoolR2Solver
 from src.solvers.cpp_rel_dag import CppRelDagSolver
 from src.solvers.cpp_struct_dag import CppStructDagSolver
+from src.solvers.cpp_vdag_beam import CppVdagBeamSolver
 from src.solvers.search_template import (
     BeamSearchSolverTemplate,
     CppSolverAdapter,
@@ -29,6 +30,7 @@ SOLVER_REGISTRY: dict[str, type[BaseSolver]] = {
     "cpp_pool_r2": CppPoolR2Solver,
     "cpp_rel_dag": CppRelDagSolver,
     "cpp_struct_dag": CppStructDagSolver,
+    "cpp_vdag_beam": CppVdagBeamSolver,
     "dp_template": DPChainSolverTemplate,
 }
 
@@ -53,6 +55,7 @@ __all__ = [
     "CppPoolR2Solver",
     "CppRelDagSolver",
     "CppStructDagSolver",
+    "CppVdagBeamSolver",
     "CppSolverAdapter",
     "DPChainSolverTemplate",
     "SOLVER_REGISTRY",
