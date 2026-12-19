@@ -2,9 +2,9 @@
 
 ## Current Milestone
 - **Git Anchor:** `0bfbcd6` (scaffold + rules + verified baseline)
-- **Best Local Score:** **147,439** (1,000/1,000 valid in `submissions/best_merged.csv`; `sample_submission.csv` = 1,490,379)
-- **Best Kaggle LB:** **147,439** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `147,551` / `147,806` / `148,716` / `149,698` / `149,911` / `151,934` / `157,560` / `160,273` / `160,393` / `160,688` / `161,553` / `162,063` / `162,194` / `162,353` / `163,564` / `167,694` / baseline `388,183`)
-- **Tests:** 222/222 `pytest` passed
+- **Best Local Score:** **146,915** (1,000/1,000 valid in `submissions/best_merged.csv`; `sample_submission.csv` = 1,490,379)
+- **Best Kaggle LB:** **146,915** (verified local/LB parity matching `submissions/best_merged.csv`; earlier ref `147,439` / `147,551` / `147,806` / `148,716` / `149,698` / `149,911` / `151,934` / `157,560` / `160,273` / `160,393` / `160,688` / `161,553` / `162,063` / `162,194` / `162,353` / `163,564` / `167,694` / baseline `388,183`)
+- **Tests:** 231/231 `pytest` passed
 - **Deadlines:** Merger Jan 21, 2027 | Final Jan 28, 2027 (max 100 subs/day)
 
 ## Core Architecture Map
@@ -44,6 +44,7 @@
 | 2026-12-18 | `cpp_vdag_sa_v5` (post-opt v5 on `30,145`) | **30,095** | **147,551** | **147,551** | 200/200 practice (`-50` vs `30,145`, `35/200`, `5.69x` LB, `179.7s`) & 1,000/1,000 puzzles merged **`147,551`** LB |
 | 2026-12-19 | `cpp_massive_mitm` (post-opt on `30,095`) | **30,074** | **147,439** | **147,439** | 200/200 practice valid (`-61.8%` vs baseline, **`-21`** additional vs `30,095`, **`16/200`** improved, **`5.69x` LB**, `261.5s`, `--r2-massive-cap 20000000 --r3-massive-cap 24000000 --rounds 4 --seed 42`, `< 390 MB` RAM) & 1,000/1,000 puzzles merged **`147,439`** LB |
 | 2026-12-19 | `cpp_vdag_fresh` (Solver #10 fresh constructor) | **32,412** (`30,020` +6s polish merge) | - | - | 200/200 practice valid (`-58.8%` vs baseline, **`-1,208`** vs `cpp_vdag_beam` `33,620`, `117/200` wins, `113.3s`, `6/200` standalone wins vs `30,074` -> `30,062`); +6s `vdag_sa_v5` polish (`31,884`, `91.5s`) merged vs `30,074` drops **`30,074 -> 30,020`** (**`-54` ops**, `19/200` wins, **`5.68x` LB**) |
+| 2026-12-19 | `cpp_ksum_mitm` (post-opt on `30,020`) | **30,018** | - | - | 200/200 practice valid (`-61.9%` vs baseline, **`-2`** additional vs `30,020`, `2/200` improved on `independent`: `practice_0054` `310->309`, `practice_0199` `250->249`; **`5.68x` LB**, `506.9s`, `--s-cap 65536 --k-residues 8 --rounds 3 --seed 42`, flat `~233 MB` RAM) |
 
 ## Failed / Discarded Ideas
 - _(None yet — record failed approaches and root causes here to avoid repeating them)_
@@ -219,3 +220,11 @@
     - `multiplicative`: `4,331 -> 4,378` (`+47`), polished merge `4,125 -> 4,124` (**`-1`**, `1/40`).
     - `tiny`: `50 -> 50`.
 - Added `tests/test_cpp_vdag_fresh.py` (Exact BFS Bootstrap missing-`1` minimal synthesis + zero-bloat DCE, Cluster-First Anchor Forest affine `m_i*H+R` + near-multiple + bilinear atoms verifying low `peak_live <= 36` & `>= 20`-op savings, explicit Prefix Wash startup-tax removal strictly beating `--no-prefix-wash`, seed reproducibility, tight `value_limit`/missing `1`/0-op/tiny/60-bit semiprime non-stall, and `practice_0001/0002/0004/0005/scored_0051` spot checks) and verified `.venv\Scripts\python.exe -m pytest`: **`222/222` passed** (`238.28s`).
+
+## Post-Optimizer Modular-Bucket k-SUM MITM: `cpp_ksum_mitm` (2026-12-19)
+- Implemented **Modular-Bucket 3-SUM / 4-SUM Value-DAG MITM** (`src/cpp/ksum_mitm_opt.cpp` -> `bin/ksum_mitm_opt.exe`, compiled cleanly with `g++ -std=c++17 -O3 -march=native -fopenmp -Wall -Wextra`, 0 warnings) and wired it into `src/optimize_sub.py` via `--engine ksum_mitm --s-cap --k-residues` (keeping all existing engines untouched):
+  - **Key upgrades:** Exact `__int128` safety & internal self-verification; `build_valid_addsub_chain` (all `k!` signed-accumulator linear orders first, then paired trees, enforcing `1 <= intermediate <= vl` at every step); target-scale-aware `S = V_avail U R1(V_avail)` (`80%` high-magnitude `[T_batch_min/64 .. vl]`, `20%` lower scales, plus Low-Pressure `V_lp <= 120` fallback on `peak_live >= 47`); **odd prime modulus bucketing `P`** (eliminating `2^k` clustering on `R1 = V * V`, e.g. `practice_0122` max bucket `3,669 -> 73`, selecting `P = 1021` for `|S| = 65,536`); lock-free partitioned `8,388,608`-slot `L_k` hash table (`128 MB`) + `2 MB` L2/L3 blocked Bloom; exhaustive parallel two-pointer pre-pass (`2..4`-op `+-r1 +- r2` & `+-r1 +- r2 +- v` on `<= 44`-bit / low-budget queries); Part A (`3`-term & `+-L +- 2*s_c`), Part B (`4`-term with `V_avail`), zero-RAM streaming Part C (`4`-term `R1 x R1` with `T*d <= vl` and `T+-v` 8-op shifts); per-`(tid, target)` hit caps + staging shrink keeping RAM flat at **`~233 MB`** across all 200 puzzles; and multi-round disjoint `4..6`-target batch sweeps + locked-target batch unfreezing.
+- Verified `200/200` valid on `runs/practice_merged_30020.csv` (`runs/20261219_044548_cpp_ksum_mitm/submission.csv`, `--rounds 3 --time-per-puzzle 14.0 --s-cap 65536 --k-residues 8 --seed 42`, `506.86s`, max `311` ops, max `4,486` bytes, **`227–233 MB`** flat RAM): total dropped **`30,020 -> 30,018`** (**`-2`** ops beyond all 10 prior solvers + `massive_mitm` + `vdag_fresh`, `-61.9%` vs baseline `78,755`, **`5.68x` LB**).
+  - Per-family breakdown: `independent` `10,588 -> 10,586` (**`-2`**, `2/45`: `practice_0054` **`310 -> 309`**, `practice_0199` **`250 -> 249`**); `mixed` `9,018`, `multiplicative` `4,124`, `shared` `6,240`, `tiny` `50` (unchanged).
+  - Spot checks: `practice_0005` `194 -> 194`, `practice_0002` `232 -> 232`, `scored_0051` `318 -> 318` (`runs/20261219_045426_cpp_ksum_mitm/submission.csv`, `10.35s`, `1,000/1,000` valid, `submissions/best_merged.csv` untouched at `146,915`; note debug run also surfaced raw `+-r1 +- r2 +- r3 +- r4` hits `raw=2` on `practice_0018` and `raw=1` on `scored_0051` that hit register-pressure ceiling on commit).
+- Added `tests/test_ksum_mitm_opt.py` (`4/5/6/7`-op exact discovery on 43–59 bit targets, `(+ + - -)` tight `vl`, `(+ - - -)` tight `vl`, `(+ + -)` signed-accumulator order, `T*7` exact-div pre-transform, locked-target batch unfreezing, seed reproducibility & monotonicity, edge cases + 60-bit semiprime non-stall, and CLI `--engine ksum_mitm` history logging) and verified `.venv\Scripts\python.exe -m pytest`: **`231/231` passed** (`291.55s`).
