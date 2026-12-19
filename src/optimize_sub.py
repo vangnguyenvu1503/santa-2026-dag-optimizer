@@ -60,6 +60,8 @@ KSUM_MITM_BINARY_NAME = "ksum_mitm_opt.exe" if sys.platform == "win32" else "ksu
 KSUM_MITM_BINARY_PATH = REPO_ROOT / "bin" / KSUM_MITM_BINARY_NAME
 VHUB_TREE_BINARY_NAME = "vhub_tree_solver.exe" if sys.platform == "win32" else "vhub_tree_solver"
 VHUB_TREE_BINARY_PATH = REPO_ROOT / "bin" / VHUB_TREE_BINARY_NAME
+DEEP_CONG_BINARY_NAME = "deep_cong_opt.exe" if sys.platform == "win32" else "deep_cong_opt"
+DEEP_CONG_BINARY_PATH = REPO_ROOT / "bin" / DEEP_CONG_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -112,9 +114,9 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt"):
+    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong"):
         raise ValueError(
-            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', or 'vhub_opt'."
+            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', or 'deep_cong'."
         )
     if len(puzzles) != len(programs):
         raise ValueError(
@@ -136,12 +138,13 @@ def optimize_programs(
     is_massive_mitm = engine == "massive_mitm"
     is_ksum_mitm = engine == "ksum_mitm"
     is_vhub_opt = engine == "vhub_opt"
+    is_deep_cong = engine == "deep_cong"
     eff_rounds = (
         rounds
         if rounds is not None
         else (
             1
-            if is_vhub_opt
+            if (is_vhub_opt or is_deep_cong)
             else (
             3
             if is_ksum_mitm
@@ -162,7 +165,7 @@ def optimize_programs(
         if time_per_puzzle is not None
         else (
             14.0
-            if is_vhub_opt
+            if (is_vhub_opt or is_deep_cong)
             else (
             14.0
             if is_ksum_mitm
@@ -239,11 +242,14 @@ def optimize_programs(
     )
     eff_seed = (
         (42 if seed is None else seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong)
         else seed
     )
 
     default_bin = (
+        DEEP_CONG_BINARY_PATH
+        if is_deep_cong
+        else (
         VHUB_TREE_BINARY_PATH
         if is_vhub_opt
         else (
@@ -291,10 +297,14 @@ def optimize_programs(
         )
         )
         )
+        )
     )
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
         src_cpp = (
+            "src/cpp/deep_cong_opt.cpp"
+            if is_deep_cong
+            else (
             "src/cpp/vhub_tree_solver.cpp"
             if is_vhub_opt
             else (
@@ -347,6 +357,7 @@ def optimize_programs(
             )
         )
         )
+        )
         raise FileNotFoundError(
             f"C++ LNS optimizer binary not found at {bin_path}. "
             f"Compile {src_cpp} with g++ -std=c++17 -O3 -march=native -fopenmp."
@@ -366,7 +377,17 @@ def optimize_programs(
         lines.append(json.dumps(payload, separators=(",", ":")))
     stdin_text = "\n".join(lines) + "\n"
 
-    if is_vhub_opt:
+    if is_deep_cong:
+        cmd = [
+            str(bin_path),
+            "--sa-iters",
+            str(eff_sa_iters),
+            "--time-per-puzzle",
+            f"{eff_tpp:.4f}",
+            "--seed",
+            str(eff_seed),
+        ]
+    elif is_vhub_opt:
         cmd = [
             str(bin_path),
             "--mode",
@@ -525,9 +546,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt"),
+        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong"),
         default="v2",
-        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', or 'vhub_opt' (Destructive Virtual-Hub Uncementer).",
+        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', or 'deep_cong' (Deep Multi-Step Linear-Order Congruence & Post-Dominator Collapse).",
     )
     parser.add_argument(
         "--rounds",
@@ -713,12 +734,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_massive_mitm = args.engine == "massive_mitm"
     is_ksum_mitm = args.engine == "ksum_mitm"
     is_vhub_opt = args.engine == "vhub_opt"
+    is_deep_cong = args.engine == "deep_cong"
     eff_rounds = (
         args.rounds
         if args.rounds is not None
         else (
             1
-            if is_vhub_opt
+            if (is_vhub_opt or is_deep_cong)
             else (
             3
             if is_ksum_mitm
@@ -739,7 +761,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.time_per_puzzle is not None
         else (
             14.0
-            if is_vhub_opt
+            if (is_vhub_opt or is_deep_cong)
             else (
             14.0
             if is_ksum_mitm
@@ -816,12 +838,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     eff_seed = (
         (42 if args.seed is None else args.seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong)
         else args.seed
     )
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if is_vhub_opt:
+    if is_deep_cong:
+        run_id = f"{timestamp}_cpp_deep_cong"
+    elif is_vhub_opt:
         run_id = f"{timestamp}_cpp_vhub_opt"
     elif is_ksum_mitm:
         run_id = f"{timestamp}_cpp_ksum_mitm"
@@ -948,7 +972,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         "beam_w": eff_beam_w,
         "top_k": args.top_k,
     }
-    if is_vhub_opt:
+    if is_deep_cong:
+        params_dict["sa_iters"] = eff_sa_iters
+        params_dict["seed"] = eff_seed
+    elif is_vhub_opt:
         params_dict["sa_iters"] = eff_sa_iters
         params_dict["seed"] = eff_seed
     elif is_ksum_mitm:
@@ -989,6 +1016,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["pair_limit"] = eff_cluster_limit
 
     solver_name = (
+        "cpp_deep_cong"
+        if is_deep_cong
+        else (
         "cpp_vhub_opt"
         if is_vhub_opt
         else (
@@ -1036,6 +1066,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         )
         )
+        )
     )
 
     summary: dict[str, Any] = {
@@ -1061,7 +1092,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "params": params_dict,
         "submission_csv": str(out_csv),
     }
-    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt:
+    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong:
         summary["seed"] = eff_seed
     if family_stats:
         summary["per_family"] = family_stats
