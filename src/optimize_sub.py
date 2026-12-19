@@ -54,6 +54,8 @@ VDAG_SA_V4_BINARY_NAME = "vdag_sa_v4.exe" if sys.platform == "win32" else "vdag_
 VDAG_SA_V4_BINARY_PATH = REPO_ROOT / "bin" / VDAG_SA_V4_BINARY_NAME
 VDAG_SA_V5_BINARY_NAME = "vdag_sa_v5.exe" if sys.platform == "win32" else "vdag_sa_v5"
 VDAG_SA_V5_BINARY_PATH = REPO_ROOT / "bin" / VDAG_SA_V5_BINARY_NAME
+MASSIVE_MITM_BINARY_NAME = "massive_mitm_opt.exe" if sys.platform == "win32" else "massive_mitm_opt"
+MASSIVE_MITM_BINARY_PATH = REPO_ROOT / "bin" / MASSIVE_MITM_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -90,6 +92,8 @@ def optimize_programs(
     cluster_limit: int | None = None,
     r2_cap: int | None = None,
     r3_cap: int | None = None,
+    r2_massive_cap: int | None = None,
+    r3_massive_cap: int | None = None,
     ils_kicks: int | None = None,
     sa_iters: int | None = None,
     seed: int | None = None,
@@ -102,9 +106,9 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5"):
+    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm"):
         raise ValueError(
-            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', or 'vdag_sa_v5'."
+            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', or 'massive_mitm'."
         )
     if len(puzzles) != len(programs):
         raise ValueError(
@@ -123,28 +127,37 @@ def optimize_programs(
     is_vdag_sa_v3 = engine == "vdag_sa_v3"
     is_vdag_sa_v4 = engine == "vdag_sa_v4"
     is_vdag_sa_v5 = engine == "vdag_sa_v5"
+    is_massive_mitm = engine == "massive_mitm"
     eff_rounds = (
         rounds
         if rounds is not None
         else (
-            1
-            if (is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
-            else (4 if (is_v5 or is_v6) else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
+            4
+            if is_massive_mitm
+            else (
+                1
+                if (is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
+                else (4 if (is_v5 or is_v6) else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
+            )
         )
     )
     eff_tpp = (
         time_per_puzzle
         if time_per_puzzle is not None
         else (
-            14.0
-            if (is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
+            12.0
+            if is_massive_mitm
             else (
-                15.0
-                if is_vdag_sa_v2
+                14.0
+                if (is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
                 else (
-                    12.0
-                    if (is_v4 or is_v5 or is_v6 or is_vdag_sa)
-                    else (8.0 if is_v3 else (10.0 if is_v2 else 8.0))
+                    15.0
+                    if is_vdag_sa_v2
+                    else (
+                        12.0
+                        if (is_v4 or is_v5 or is_v6 or is_vdag_sa)
+                        else (8.0 if is_v3 else (10.0 if is_v2 else 8.0))
+                    )
                 )
             )
         )
@@ -153,15 +166,19 @@ def optimize_programs(
         beam_w
         if beam_w is not None
         else (
-            1200
-            if (is_vdag_sa_v4 or is_vdag_sa_v5)
+            400
+            if is_massive_mitm
             else (
-                1000
-                if (is_vdag_sa_v2 or is_vdag_sa_v3)
+                1200
+                if (is_vdag_sa_v4 or is_vdag_sa_v5)
                 else (
-                    800
-                    if is_vdag_sa
-                    else (1400 if (is_v4 or is_v5 or is_v6) else (300 if is_v3 else (700 if is_v2 else 500)))
+                    1000
+                    if (is_vdag_sa_v2 or is_vdag_sa_v3)
+                    else (
+                        800
+                        if is_vdag_sa
+                        else (1400 if (is_v4 or is_v5 or is_v6) else (300 if is_v3 else (700 if is_v2 else 500)))
+                    )
                 )
             )
         )
@@ -182,6 +199,8 @@ def optimize_programs(
     )
     eff_r2_cap = r2_cap if r2_cap is not None else (1200000 if is_vdag_sa_v5 else 1000000)
     eff_r3_cap = r3_cap if r3_cap is not None else 6000000
+    eff_r2_massive_cap = r2_massive_cap if r2_massive_cap is not None else 20000000
+    eff_r3_massive_cap = r3_massive_cap if r3_massive_cap is not None else 24000000
     eff_ils_kicks = ils_kicks if ils_kicks is not None else (8 if is_v6 else 6)
     eff_sa_iters = (
         sa_iters
@@ -190,38 +209,42 @@ def optimize_programs(
     )
     eff_seed = (
         (42 if seed is None else seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm)
         else seed
     )
 
     default_bin = (
-        VDAG_SA_V5_BINARY_PATH
-        if is_vdag_sa_v5
+        MASSIVE_MITM_BINARY_PATH
+        if is_massive_mitm
         else (
-            VDAG_SA_V4_BINARY_PATH
-            if is_vdag_sa_v4
+            VDAG_SA_V5_BINARY_PATH
+            if is_vdag_sa_v5
             else (
-                VDAG_SA_V3_BINARY_PATH
-                if is_vdag_sa_v3
+                VDAG_SA_V4_BINARY_PATH
+                if is_vdag_sa_v4
                 else (
-                    VDAG_SA_V2_BINARY_PATH
-                    if is_vdag_sa_v2
+                    VDAG_SA_V3_BINARY_PATH
+                    if is_vdag_sa_v3
                     else (
-                        VDAG_SA_BINARY_PATH
-                        if is_vdag_sa
+                        VDAG_SA_V2_BINARY_PATH
+                        if is_vdag_sa_v2
                         else (
-                            V6_BINARY_PATH
-                            if is_v6
+                            VDAG_SA_BINARY_PATH
+                            if is_vdag_sa
                             else (
-                                V5_BINARY_PATH
-                                if is_v5
+                                V6_BINARY_PATH
+                                if is_v6
                                 else (
-                                    V4_BINARY_PATH
-                                    if is_v4
+                                    V5_BINARY_PATH
+                                    if is_v5
                                     else (
-                                        V3_BINARY_PATH
-                                        if is_v3
-                                        else (V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH)
+                                        V4_BINARY_PATH
+                                        if is_v4
+                                        else (
+                                            V3_BINARY_PATH
+                                            if is_v3
+                                            else (V2_BINARY_PATH if is_v2 else DEFAULT_BINARY_PATH)
+                                        )
                                     )
                                 )
                             )
@@ -234,36 +257,40 @@ def optimize_programs(
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
         src_cpp = (
-            "src/cpp/vdag_sa_v5.cpp"
-            if is_vdag_sa_v5
+            "src/cpp/massive_mitm_opt.cpp"
+            if is_massive_mitm
             else (
-                "src/cpp/vdag_sa_v4.cpp"
-                if is_vdag_sa_v4
+                "src/cpp/vdag_sa_v5.cpp"
+                if is_vdag_sa_v5
                 else (
-                    "src/cpp/vdag_sa_v3.cpp"
-                    if is_vdag_sa_v3
+                    "src/cpp/vdag_sa_v4.cpp"
+                    if is_vdag_sa_v4
                     else (
-                        "src/cpp/vdag_sa_v2.cpp"
-                        if is_vdag_sa_v2
+                        "src/cpp/vdag_sa_v3.cpp"
+                        if is_vdag_sa_v3
                         else (
-                            "src/cpp/vdag_sa_optimizer.cpp"
-                            if is_vdag_sa
+                            "src/cpp/vdag_sa_v2.cpp"
+                            if is_vdag_sa_v2
                             else (
-                                "src/cpp/lns_v6_super.cpp"
-                                if is_v6
+                                "src/cpp/vdag_sa_optimizer.cpp"
+                                if is_vdag_sa
                                 else (
-                                    "src/cpp/lns_v5_ils.cpp"
-                                    if is_v5
+                                    "src/cpp/lns_v6_super.cpp"
+                                    if is_v6
                                     else (
-                                        "src/cpp/lns_v4_deep.cpp"
-                                        if is_v4
+                                        "src/cpp/lns_v5_ils.cpp"
+                                        if is_v5
                                         else (
-                                            "src/cpp/lns_v3_r3mitm.cpp"
-                                            if is_v3
+                                            "src/cpp/lns_v4_deep.cpp"
+                                            if is_v4
                                             else (
-                                                "src/cpp/lns_v2_optimizer.cpp"
-                                                if is_v2
-                                                else "src/cpp/lns_optimizer.cpp"
+                                                "src/cpp/lns_v3_r3mitm.cpp"
+                                                if is_v3
+                                                else (
+                                                    "src/cpp/lns_v2_optimizer.cpp"
+                                                    if is_v2
+                                                    else "src/cpp/lns_optimizer.cpp"
+                                                )
                                             )
                                         )
                                     )
@@ -293,7 +320,23 @@ def optimize_programs(
         lines.append(json.dumps(payload, separators=(",", ":")))
     stdin_text = "\n".join(lines) + "\n"
 
-    if is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5:
+    if is_massive_mitm:
+        cmd = [
+            str(bin_path),
+            "--rounds",
+            str(eff_rounds),
+            "--time-per-puzzle",
+            f"{eff_tpp:.4f}",
+            "--r2-massive-cap",
+            str(eff_r2_massive_cap),
+            "--r3-massive-cap",
+            str(eff_r3_massive_cap),
+            "--beam-w",
+            str(eff_beam_w),
+            "--seed",
+            str(eff_seed),
+        ]
+    elif is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5:
         cmd = [
             str(bin_path),
             "--sa-iters",
@@ -408,9 +451,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5"),
+        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm"),
         default="v2",
-        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa' (Whole-DAG SA v1), 'vdag_sa_v2' (Whole-DAG SA v2), 'vdag_sa_v3' (Whole-DAG SA v3), 'vdag_sa_v4' (Whole-DAG SA v4), or 'vdag_sa_v5' (Whole-DAG SA v5 with Residual-Bridge 4-Leaf Trees, R2xR1 Harvester & Move 9 Unpinning).",
+        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', or 'massive_mitm' (Shared-Memory Parallel Massive-MITM Optimizer).",
     )
     parser.add_argument(
         "--rounds",
@@ -453,6 +496,18 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         type=int,
         default=6000000,
         help="Max sorted R3 values per thread for v3 (default: 6000000).",
+    )
+    parser.add_argument(
+        "--r2-massive-cap",
+        type=int,
+        default=None,
+        help="Max shared sorted R2 entries for massive_mitm Engine 1 (default: 20000000).",
+    )
+    parser.add_argument(
+        "--r3-massive-cap",
+        type=int,
+        default=None,
+        help="Max shared sorted R3 entries for massive_mitm Engine 2 (default: 24000000).",
     )
     parser.add_argument(
         "--checkpoints",
@@ -569,28 +624,37 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_vdag_sa_v3 = args.engine == "vdag_sa_v3"
     is_vdag_sa_v4 = args.engine == "vdag_sa_v4"
     is_vdag_sa_v5 = args.engine == "vdag_sa_v5"
+    is_massive_mitm = args.engine == "massive_mitm"
     eff_rounds = (
         args.rounds
         if args.rounds is not None
         else (
-            1
-            if (is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
-            else (4 if (is_v5 or is_v6) else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
+            4
+            if is_massive_mitm
+            else (
+                1
+                if (is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
+                else (4 if (is_v5 or is_v6) else (8 if is_v4 else (3 if is_v3 else (8 if is_v2 else 6))))
+            )
         )
     )
     eff_tpp = (
         args.time_per_puzzle
         if args.time_per_puzzle is not None
         else (
-            14.0
-            if (is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
+            12.0
+            if is_massive_mitm
             else (
-                15.0
-                if is_vdag_sa_v2
+                14.0
+                if (is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
                 else (
-                    12.0
-                    if (is_v4 or is_v5 or is_v6 or is_vdag_sa)
-                    else (8.0 if is_v3 else (10.0 if is_v2 else 8.0))
+                    15.0
+                    if is_vdag_sa_v2
+                    else (
+                        12.0
+                        if (is_v4 or is_v5 or is_v6 or is_vdag_sa)
+                        else (8.0 if is_v3 else (10.0 if is_v2 else 8.0))
+                    )
                 )
             )
         )
@@ -599,15 +663,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.beam_w
         if args.beam_w is not None
         else (
-            1200
-            if (is_vdag_sa_v4 or is_vdag_sa_v5)
+            400
+            if is_massive_mitm
             else (
-                1000
-                if (is_vdag_sa_v2 or is_vdag_sa_v3)
+                1200
+                if (is_vdag_sa_v4 or is_vdag_sa_v5)
                 else (
-                    800
-                    if is_vdag_sa
-                    else (1400 if (is_v4 or is_v5 or is_v6) else (300 if is_v3 else (700 if is_v2 else 500)))
+                    1000
+                    if (is_vdag_sa_v2 or is_vdag_sa_v3)
+                    else (
+                        800
+                        if is_vdag_sa
+                        else (1400 if (is_v4 or is_v5 or is_v6) else (300 if is_v3 else (700 if is_v2 else 500)))
+                    )
                 )
             )
         )
@@ -628,6 +696,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     eff_r2_cap = args.r2_cap if args.r2_cap is not None else (1200000 if is_vdag_sa_v5 else 1000000)
     eff_r3_cap = args.r3_cap
+    eff_r2_massive_cap = args.r2_massive_cap if args.r2_massive_cap is not None else 20000000
+    eff_r3_massive_cap = args.r3_massive_cap if args.r3_massive_cap is not None else 24000000
     eff_ils_kicks = args.ils_kicks if args.ils_kicks is not None else (8 if is_v6 else 6)
     eff_sa_iters = (
         args.sa_iters
@@ -636,12 +706,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     eff_seed = (
         (42 if args.seed is None else args.seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm)
         else args.seed
     )
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if is_vdag_sa_v5:
+    if is_massive_mitm:
+        run_id = f"{timestamp}_cpp_massive_mitm"
+    elif is_vdag_sa_v5:
         run_id = f"{timestamp}_cpp_vdag_sa_v5"
     elif is_vdag_sa_v4:
         run_id = f"{timestamp}_cpp_vdag_sa_v4"
@@ -681,6 +753,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cluster_limit=eff_cluster_limit,
         r2_cap=eff_r2_cap,
         r3_cap=eff_r3_cap,
+        r2_massive_cap=eff_r2_massive_cap,
+        r3_massive_cap=eff_r3_massive_cap,
         ils_kicks=eff_ils_kicks,
         sa_iters=eff_sa_iters,
         seed=eff_seed,
@@ -758,7 +832,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         "beam_w": eff_beam_w,
         "top_k": args.top_k,
     }
-    if is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5:
+    if is_massive_mitm:
+        params_dict["r2_massive_cap"] = eff_r2_massive_cap
+        params_dict["r3_massive_cap"] = eff_r3_massive_cap
+        params_dict["seed"] = eff_seed
+    elif is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5:
         params_dict["sa_iters"] = eff_sa_iters
         if is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5:
             params_dict["r2_cap"] = eff_r2_cap
@@ -788,33 +866,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["pair_limit"] = eff_cluster_limit
 
     solver_name = (
-        "cpp_vdag_sa_v5"
-        if is_vdag_sa_v5
+        "cpp_massive_mitm"
+        if is_massive_mitm
         else (
-            "cpp_vdag_sa_v4"
-            if is_vdag_sa_v4
+            "cpp_vdag_sa_v5"
+            if is_vdag_sa_v5
             else (
-                "cpp_vdag_sa_v3"
-                if is_vdag_sa_v3
+                "cpp_vdag_sa_v4"
+                if is_vdag_sa_v4
                 else (
-                    "cpp_vdag_sa_v2"
-                    if is_vdag_sa_v2
+                    "cpp_vdag_sa_v3"
+                    if is_vdag_sa_v3
                     else (
-                        "cpp_vdag_sa"
-                        if is_vdag_sa
+                        "cpp_vdag_sa_v2"
+                        if is_vdag_sa_v2
                         else (
-                            "lns_v6_super"
-                            if is_v6
+                            "cpp_vdag_sa"
+                            if is_vdag_sa
                             else (
-                                "lns_v5_ils"
-                                if is_v5
+                                "lns_v6_super"
+                                if is_v6
                                 else (
-                                    "lns_v4_deep"
-                                    if is_v4
+                                    "lns_v5_ils"
+                                    if is_v5
                                     else (
-                                        "lns_v3_r3mitm"
-                                        if is_v3
-                                        else ("lns_v2_optimizer" if is_v2 else "lns_optimizer")
+                                        "lns_v4_deep"
+                                        if is_v4
+                                        else (
+                                            "lns_v3_r3mitm"
+                                            if is_v3
+                                            else ("lns_v2_optimizer" if is_v2 else "lns_optimizer")
+                                        )
                                     )
                                 )
                             )
@@ -848,7 +930,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "params": params_dict,
         "submission_csv": str(out_csv),
     }
-    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5:
+    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm:
         summary["seed"] = eff_seed
     if family_stats:
         summary["per_family"] = family_stats
