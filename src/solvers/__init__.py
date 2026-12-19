@@ -14,6 +14,7 @@ from src.solvers.cpp_rel_dag import CppRelDagSolver
 from src.solvers.cpp_struct_dag import CppStructDagSolver
 from src.solvers.cpp_vdag_beam import CppVdagBeamSolver
 from src.solvers.cpp_vdag_fresh import CppVdagFreshSolver
+from src.solvers.cpp_vhub_tree import CppVhubTreeSolver
 from src.solvers.search_template import (
     BeamSearchSolverTemplate,
     CppSolverAdapter,
@@ -33,6 +34,7 @@ SOLVER_REGISTRY: dict[str, type[BaseSolver]] = {
     "cpp_struct_dag": CppStructDagSolver,
     "cpp_vdag_beam": CppVdagBeamSolver,
     "cpp_vdag_fresh": CppVdagFreshSolver,
+    "cpp_vhub_tree": CppVhubTreeSolver,
     "dp_template": DPChainSolverTemplate,
 }
 
@@ -59,6 +61,7 @@ __all__ = [
     "CppStructDagSolver",
     "CppVdagBeamSolver",
     "CppVdagFreshSolver",
+    "CppVhubTreeSolver",
     "CppSolverAdapter",
     "DPChainSolverTemplate",
     "SOLVER_REGISTRY",
