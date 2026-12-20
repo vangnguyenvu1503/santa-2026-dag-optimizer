@@ -68,6 +68,8 @@ BILIN_MITM_BINARY_NAME = "bilin_mitm_opt.exe" if sys.platform == "win32" else "b
 BILIN_MITM_BINARY_PATH = REPO_ROOT / "bin" / BILIN_MITM_BINARY_NAME
 CHOKEPOINT_BINARY_NAME = "chokepoint_opt.exe" if sys.platform == "win32" else "chokepoint_opt"
 CHOKEPOINT_BINARY_PATH = REPO_ROOT / "bin" / CHOKEPOINT_BINARY_NAME
+BACKBONE_BINARY_NAME = "backbone_opt.exe" if sys.platform == "win32" else "backbone_opt"
+BACKBONE_BINARY_PATH = REPO_ROOT / "bin" / BACKBONE_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -121,9 +123,9 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint"):
+    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone"):
         raise ValueError(
-            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', or 'chokepoint'."
+            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', or 'backbone'."
         )
     if len(puzzles) != len(programs):
         raise ValueError(
@@ -149,12 +151,13 @@ def optimize_programs(
     is_deep_cong_v2 = engine == "deep_cong_v2"
     is_bilin_mitm = engine == "bilin_mitm"
     is_chokepoint = engine == "chokepoint"
+    is_backbone = engine == "backbone"
     eff_rounds = (
         rounds
         if rounds is not None
         else (
             1
-            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint)
+            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone)
             else (
             3
             if is_ksum_mitm
@@ -174,6 +177,9 @@ def optimize_programs(
         time_per_puzzle
         if time_per_puzzle is not None
         else (
+            18.0
+            if is_backbone
+            else (
             16.0
             if (is_bilin_mitm or is_chokepoint)
             else (
@@ -198,6 +204,7 @@ def optimize_programs(
                         )
                     )
                 )
+            )
             )
             )
             )
@@ -253,18 +260,25 @@ def optimize_programs(
         sa_iters
         if sa_iters is not None
         else (
+            120
+            if is_backbone
+            else (
             240
             if is_chokepoint
             else (160 if is_bilin_mitm else (600 if (is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5) else 250))
+            )
         )
     )
     eff_seed = (
         (42 if seed is None else seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone)
         else seed
     )
 
     default_bin = (
+        BACKBONE_BINARY_PATH
+        if is_backbone
+        else (
         CHOKEPOINT_BINARY_PATH
         if is_chokepoint
         else (
@@ -328,10 +342,14 @@ def optimize_programs(
         )
         )
         )
+        )
     )
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
         src_cpp = (
+            "src/cpp/backbone_opt.cpp"
+            if is_backbone
+            else (
             "src/cpp/chokepoint_opt.cpp"
             if is_chokepoint
             else (
@@ -400,6 +418,7 @@ def optimize_programs(
         )
         )
         )
+        )
         raise FileNotFoundError(
             f"C++ LNS optimizer binary not found at {bin_path}. "
             f"Compile {src_cpp} with g++ -std=c++17 -O3 -march=native -fopenmp."
@@ -419,7 +438,7 @@ def optimize_programs(
         lines.append(json.dumps(payload, separators=(",", ":")))
     stdin_text = "\n".join(lines) + "\n"
 
-    if is_chokepoint or is_bilin_mitm:
+    if is_backbone or is_chokepoint or is_bilin_mitm:
         cmd = [
             str(bin_path),
             "--sa-iters",
@@ -572,6 +591,12 @@ def optimize_programs(
 
     optimized: list[Program] = []
     total_remat_wins = 0
+    basin_wins: dict[str, int] = {
+        "core_surgery": 0,
+        "prefix_inversion": 0,
+        "backbone_sa": 0,
+        "polish": 0,
+    }
     for puzzle, orig_prog, raw_line in zip(puzzles, parsed_inputs, out_lines):
         rec = json.loads(raw_line)
         if rec.get("id") != puzzle.id:
@@ -587,10 +612,15 @@ def optimize_programs(
             optimized.append(cand)
             if "remat_wins" in rec:
                 total_remat_wins += int(rec["remat_wins"])
+            bwin = rec.get("basin_win")
+            if isinstance(bwin, str) and bwin in basin_wins:
+                basin_wins[bwin] += 1
         else:
             optimized.append(orig_prog)
     if stats_out is not None:
         stats_out["remat_wins"] = total_remat_wins
+        if is_backbone:
+            stats_out["basin_wins"] = basin_wins
     return optimized
 
 
@@ -615,9 +645,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint"),
+        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone"),
         default="v2",
-        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', or 'chokepoint' (Parasitic Chokepoint Cluster Ruin, R1-Divisor Congruence & 1-Op Live-Range Splitting).",
+        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', or 'backbone' (Global Core-Backbone & Target-Order Re-Synthesizer).",
     )
     parser.add_argument(
         "--rounds",
@@ -807,12 +837,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_deep_cong_v2 = args.engine == "deep_cong_v2"
     is_bilin_mitm = args.engine == "bilin_mitm"
     is_chokepoint = args.engine == "chokepoint"
+    is_backbone = args.engine == "backbone"
     eff_rounds = (
         args.rounds
         if args.rounds is not None
         else (
             1
-            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint)
+            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone)
             else (
             3
             if is_ksum_mitm
@@ -832,6 +863,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.time_per_puzzle
         if args.time_per_puzzle is not None
         else (
+            18.0
+            if is_backbone
+            else (
             16.0
             if (is_bilin_mitm or is_chokepoint)
             else (
@@ -856,6 +890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                     )
                 )
+            )
             )
             )
             )
@@ -911,19 +946,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.sa_iters
         if args.sa_iters is not None
         else (
+            120
+            if is_backbone
+            else (
             240
             if is_chokepoint
             else (160 if is_bilin_mitm else (600 if (is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5) else 250))
+            )
         )
     )
     eff_seed = (
         (42 if args.seed is None else args.seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone)
         else args.seed
     )
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if is_chokepoint:
+    if is_backbone:
+        run_id = f"{timestamp}_cpp_backbone"
+    elif is_chokepoint:
         run_id = f"{timestamp}_cpp_chokepoint"
     elif is_bilin_mitm:
         run_id = f"{timestamp}_cpp_bilin_mitm"
@@ -1060,7 +1101,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "beam_w": eff_beam_w,
         "top_k": args.top_k,
     }
-    if is_chokepoint or is_bilin_mitm or is_deep_cong_v2 or is_deep_cong:
+    if is_backbone or is_chokepoint or is_bilin_mitm or is_deep_cong_v2 or is_deep_cong:
         params_dict["sa_iters"] = eff_sa_iters
         params_dict["seed"] = eff_seed
     elif is_vhub_opt:
@@ -1104,6 +1145,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["pair_limit"] = eff_cluster_limit
 
     solver_name = (
+        "cpp_backbone"
+        if is_backbone
+        else (
         "cpp_chokepoint"
         if is_chokepoint
         else (
@@ -1167,6 +1211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         )
         )
+        )
     )
 
     summary: dict[str, Any] = {
@@ -1192,10 +1237,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "params": params_dict,
         "submission_csv": str(out_csv),
     }
-    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint:
+    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone:
         summary["seed"] = eff_seed
-    if is_chokepoint:
+    if is_chokepoint or is_backbone:
         summary["remat_wins"] = int(opt_extra_stats.get("remat_wins", 0))
+    if is_backbone:
+        summary["basin_wins"] = dict(opt_extra_stats.get("basin_wins", {}))
     if family_stats:
         summary["per_family"] = family_stats
 
@@ -1246,8 +1293,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"min={summary['min_instructions']}, max={report.max_instructions} ops, "
         f"max_bytes={report.max_bytes:,}, elapsed={elapsed_sec:.2f}s"
     )
-    if is_chokepoint:
+    if is_chokepoint or is_backbone:
         print(f"Rematerialization wins: {summary['remat_wins']}")
+    if is_backbone:
+        print(f"Basin wins: {summary['basin_wins']}")
     if family_stats:
         print("Per-family breakdown:")
         for fam, st in family_stats.items():
