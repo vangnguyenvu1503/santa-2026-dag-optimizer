@@ -219,17 +219,168 @@ def _simulate_program_values(puzzle: Puzzle, prog: Program) -> set[int]:
     return vals
 
 
+def _compute_program_step_metrics(puzzle: Puzzle, prog: Program) -> tuple[int, int]:
+    """Return `(ft_step, half_step)` for a valid program.
+
+    `ft_step` is the 0-indexed instruction step when the first non-starting target is hit;
+    `half_step` is the 0-indexed step when `ceil(NT / 2)` distinct non-starting targets are hit.
+    """
+    rem = set(puzzle.targets) - set(puzzle.starting_values)
+    nt = len(rem)
+    if nt == 0:
+        return 0, 0
+    half_need = (nt + 1) // 2
+    regs: list[int | None] = [None] * puzzle.registers
+    for idx, sv in enumerate(puzzle.starting_values):
+        regs[idx] = sv
+    ft_step = len(prog)
+    half_step = len(prog)
+    hits = 0
+    for step, (op, i, j, d) in enumerate(prog):
+        a = regs[int(i)]
+        b = regs[int(j)]
+        if a is None or b is None:
+            break
+        if op == "+":
+            res = a + b
+        elif op == "-":
+            res = a - b
+        elif op == "*":
+            res = a * b
+        elif op == "/":
+            if b <= 0 or a % b != 0:
+                break
+            res = a // b
+        else:
+            break
+        regs[int(d)] = res
+        if res in rem:
+            rem.remove(res)
+            hits += 1
+            if hits == 1:
+                ft_step = step
+            if hits == half_need:
+                half_step = step
+    return ft_step, half_step
+
+
+class DagAugmentClient:
+    """Persistent streaming JSONL client for `bin/dag_scheduler.exe augment` (used for Pass 2)."""
+
+    def __init__(
+        self,
+        binary_path: str | Path | None = None,
+        *,
+        max_nodes: int = 1800,
+        max_recipes: int = 9500,
+        max_programs: int = 24,
+        max_cross_per_node: int = 16,
+    ) -> None:
+        self.bin_path = _resolve_binary(binary_path)
+        self.max_nodes = max_nodes
+        self.max_recipes = max_recipes
+        self.max_programs = max_programs
+        self.max_cross_per_node = max_cross_per_node
+        self._proc: subprocess.Popen[str] | None = None
+
+    def _ensure_started(self) -> subprocess.Popen[str]:
+        if self._proc is None or self._proc.poll() is not None:
+            self._proc = subprocess.Popen(
+                [
+                    str(self.bin_path),
+                    "augment",
+                    "--max-nodes",
+                    str(self.max_nodes),
+                    "--max-recipes",
+                    str(self.max_recipes),
+                    "--max-programs",
+                    str(self.max_programs),
+                    "--max-cross-per-node",
+                    str(self.max_cross_per_node),
+                ],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                bufsize=1,
+                env=_build_subprocess_env(),
+            )
+        return self._proc
+
+    def augment(
+        self,
+        puzzle: Puzzle,
+        programs: Sequence[Program | str],
+        *,
+        max_nodes: int | None = None,
+        max_recipes: int | None = None,
+        max_programs: int | None = None,
+        max_cross_per_node: int | None = None,
+    ) -> dict[str, Any]:
+        proc = self._ensure_started()
+        assert proc.stdin is not None and proc.stdout is not None
+        eff_mp = self.max_programs if max_programs is None else max_programs
+        if len(programs) > eff_mp:
+            parsed_progs = select_diverse_programs(puzzle, programs, max_programs=eff_mp)
+        else:
+            parsed_progs = [_parse_program_value(p) for p in programs]
+        payload = {
+            "id": puzzle.id,
+            "starting_values": list(puzzle.starting_values),
+            "targets": list(puzzle.targets),
+            "value_limit": puzzle.value_limit,
+            "registers": puzzle.registers,
+            "programs": parsed_progs,
+            "max_nodes": self.max_nodes if max_nodes is None else max_nodes,
+            "max_recipes": self.max_recipes if max_recipes is None else max_recipes,
+            "max_programs": eff_mp,
+            "max_cross_per_node": (
+                self.max_cross_per_node if max_cross_per_node is None else max_cross_per_node
+            ),
+        }
+        proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
+        proc.stdin.flush()
+        resp_line = proc.stdout.readline()
+        if not resp_line:
+            stderr_out = proc.stderr.read() if proc.stderr is not None else ""
+            self.close()
+            raise RuntimeError(f"dag_scheduler augment closed unexpectedly: {stderr_out.strip()}")
+        return json.loads(resp_line)
+
+    def close(self) -> None:
+        if self._proc is not None:
+            try:
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            except OSError:
+                pass
+            try:
+                self._proc.wait(timeout=3.0)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+            finally:
+                self._proc = None
+
+    def __enter__(self) -> DagAugmentClient:
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+
 def select_diverse_programs(
     puzzle: Puzzle,
     programs: Sequence[Program | str],
     *,
-    max_programs: int = 16,
+    max_programs: int = 24,
 ) -> list[Program]:
     """Select up to `max_programs` valid candidates: always keep shortest incumbent first,
-    then greedily maximize `value_set_novelty - 0.15 * (len - best_len)`."""
+    then greedily maximize value-set novelty with a `+0.35` prefix-advantage bonus for
+    clean-prefix donors (`half_step < inc_half_step` or `ft_step < inc_ft_step`)."""
     if not programs:
         return []
-    parsed: list[tuple[Program, int, set[int]]] = []
+    parsed: list[tuple[Program, int, set[int], int, int]] = []
     seen_str: set[str] = set()
     for raw in programs:
         prog = _parse_program_value(raw)
@@ -240,7 +391,8 @@ def select_diverse_programs(
         if not vr.valid:
             continue
         seen_str.add(ps)
-        parsed.append((prog, vr.instruction_count, _simulate_program_values(puzzle, prog)))
+        ft_s, half_s = _compute_program_step_metrics(puzzle, prog)
+        parsed.append((prog, vr.instruction_count, _simulate_program_values(puzzle, prog), ft_s, half_s))
 
     if not parsed:
         return []
@@ -251,6 +403,8 @@ def select_diverse_programs(
     # Always keep the shortest valid incumbent first
     best_idx = min(range(len(parsed)), key=lambda i: parsed[i][1])
     best_len = parsed[best_idx][1]
+    best_ft = parsed[best_idx][3]
+    best_half = parsed[best_idx][4]
     selected: list[Program] = [parsed[best_idx][0]]
     chosen = [False] * len(parsed)
     chosen[best_idx] = True
@@ -259,11 +413,14 @@ def select_diverse_programs(
     while len(selected) < max_programs:
         pick = -1
         best_sc = -1e18
-        for i, (_prog, plen, vset) in enumerate(parsed):
+        for i, (_prog, plen, vset, ft_s, half_s) in enumerate(parsed):
             if chosen[i]:
                 continue
             novel = len(vset - union_vals)
-            sc = float(novel) - 0.15 * float(max(0, plen - best_len))
+            prefix_adv = novel > 0 and (half_s < best_half or ft_s < best_ft)
+            bonus = 0.35 * float(max(1, len(vset))) if prefix_adv else 0.0
+            len_pen = (0.05 if prefix_adv else 0.15) * float(max(0, plen - best_len))
+            sc = float(novel) + bonus - len_pen
             if sc > best_sc + 1e-9 or (
                 abs(sc - best_sc) <= 1e-9 and pick >= 0 and plen < parsed[pick][1]
             ):
@@ -281,10 +438,10 @@ def augment_puzzles(
     puzzles: Sequence[Puzzle],
     programs_per_puzzle: Sequence[Sequence[Program | str]],
     *,
-    max_nodes: int = 1400,
-    max_recipes: int = 6500,
-    max_programs: int = 16,
-    max_cross_per_node: int = 12,
+    max_nodes: int = 1800,
+    max_recipes: int = 9500,
+    max_programs: int = 24,
+    max_cross_per_node: int = 16,
     binary_path: str | Path | None = None,
     timeout_sec: float | None = None,
 ) -> list[dict[str, Any]]:
@@ -756,44 +913,51 @@ def solve_recipe_graph_cpsat(
     return base_diag
 
 
-# Per-worker persistent scheduler client (avoids spawning C++ process per puzzle)
+# Per-worker persistent scheduler & augment clients (avoids spawning C++ process per puzzle)
 _WORKER_SCHEDULER: DagSchedulerClient | None = None
 _WORKER_SCHEDULER_KEY: tuple[str, int, int] | None = None
+_WORKER_AUGMENTER: DagAugmentClient | None = None
+_WORKER_AUGMENTER_KEY: tuple[str, int, int, int, int] | None = None
 
 
 def _cleanup_worker_scheduler() -> None:
-    global _WORKER_SCHEDULER
+    global _WORKER_SCHEDULER, _WORKER_AUGMENTER
     if _WORKER_SCHEDULER is not None:
         _WORKER_SCHEDULER.close()
         _WORKER_SCHEDULER = None
+    if _WORKER_AUGMENTER is not None:
+        _WORKER_AUGMENTER.close()
+        _WORKER_AUGMENTER = None
 
 
 atexit.register(_cleanup_worker_scheduler)
 
 
-def _worker_solve_one(task: tuple[Any, ...]) -> dict[str, Any]:
-    global _WORKER_SCHEDULER, _WORKER_SCHEDULER_KEY
-    (
-        puzzle,
-        graph,
-        time_limit,
-        strict_only,
-        max_retries,
-        cp_workers,
-        seed,
-        trials,
-        allow_remat,
-        bin_path_str,
-    ) = task
-    key = (bin_path_str, trials, seed)
-    if _WORKER_SCHEDULER is None or _WORKER_SCHEDULER_KEY != key:
-        _cleanup_worker_scheduler()
-        _WORKER_SCHEDULER = DagSchedulerClient(
-            binary_path=bin_path_str, trials=trials, seed=seed
-        )
-        _WORKER_SCHEDULER_KEY = key
-
-    return solve_recipe_graph_cpsat(
+def _solve_puzzle_two_pass(
+    puzzle: Puzzle,
+    graph: dict[str, Any],
+    cand_programs: Sequence[Program | str],
+    *,
+    time_limit: float,
+    strict_only: bool,
+    max_retries: int,
+    cp_workers: int,
+    seed: int,
+    trials: int,
+    allow_remat: bool,
+    max_nodes: int,
+    max_recipes: int,
+    max_programs: int,
+    max_cross_per_node: int,
+    enable_pass2: bool,
+    scheduler: DagSchedulerClient,
+    augmenter: DagAugmentClient | None,
+    binary_path: str | Path,
+) -> dict[str, Any]:
+    """Run Pass 1 CP-SAT, and on a strict win with >= 35% budget left, inject the new winner,
+    synthesize fresh cross-recipes around its nodes, and run Pass 2 iterative CP-SAT refinement."""
+    t_start = time.perf_counter()
+    res = solve_recipe_graph_cpsat(
         puzzle,
         graph,
         time_limit=time_limit,
@@ -803,7 +967,144 @@ def _worker_solve_one(task: tuple[Any, ...]) -> dict[str, Any]:
         seed=seed,
         trials=trials,
         allow_remat=allow_remat,
+        scheduler=scheduler,
+        binary_path=binary_path,
+    )
+    res["pass2_improved"] = False
+    res["pass2_saved"] = 0
+
+    if not enable_pass2 or not res.get("improved"):
+        return res
+
+    rem_time = float(time_limit) - (time.perf_counter() - t_start)
+    if rem_time < max(0.15, 0.35 * float(time_limit)):
+        return res
+
+    pass1_prog = res.get("program")
+    pass1_len = res.get("new_len")
+    orig_len = res.get("orig_len")
+    if not pass1_prog or pass1_len is None or pass1_len <= 1:
+        return res
+
+    # Inject the new winner as the new incumbent alongside all puzzle candidates & re-augment
+    new_cands: list[Program | str] = [pass1_prog] + list(cand_programs)
+    if augmenter is not None:
+        graph2 = augmenter.augment(
+            puzzle,
+            new_cands,
+            max_nodes=max_nodes,
+            max_recipes=max_recipes,
+            max_programs=max_programs,
+            max_cross_per_node=max_cross_per_node,
+        )
+    else:
+        graph2 = augment_puzzles(
+            [puzzle],
+            [new_cands],
+            max_nodes=max_nodes,
+            max_recipes=max_recipes,
+            max_programs=max_programs,
+            max_cross_per_node=max_cross_per_node,
+            binary_path=binary_path,
+        )[0]
+
+    if not graph2.get("valid"):
+        return res
+
+    rem_time2 = float(time_limit) - (time.perf_counter() - t_start)
+    if rem_time2 <= 0.08:
+        return res
+
+    res2 = solve_recipe_graph_cpsat(
+        puzzle,
+        graph2,
+        time_limit=rem_time2,
+        strict_only=True,
+        max_retries=max_retries,
+        cp_workers=cp_workers,
+        seed=seed + 7919,
+        trials=trials,
+        allow_remat=allow_remat,
+        scheduler=scheduler,
+        binary_path=binary_path,
+    )
+    if res2.get("improved") and res2.get("new_len") is not None and res2["new_len"] < pass1_len:
+        vr2 = verify_program(puzzle, res2["program"])
+        if vr2.valid and vr2.instruction_count < pass1_len:
+            p2_len = vr2.instruction_count
+            res["program"] = res2["program"]
+            res["new_len"] = p2_len
+            res["dag_len"] = res2.get("dag_len")
+            res["saved"] = (orig_len - p2_len) if orig_len is not None else res["saved"]
+            res["used_spill"] = bool(res2.get("used_spill", False))
+            res["used_remat"] = bool(res.get("used_remat", False) or res2.get("used_remat", False))
+            res["remat_clones"] = int(res2.get("remat_clones", 0))
+            res["pass2_improved"] = True
+            res["pass2_saved"] = pass1_len - p2_len
+            res["elapsed_sec"] = round(time.perf_counter() - t_start, 4)
+    return res
+
+
+def _worker_solve_one(task: tuple[Any, ...]) -> dict[str, Any]:
+    global _WORKER_SCHEDULER, _WORKER_SCHEDULER_KEY, _WORKER_AUGMENTER, _WORKER_AUGMENTER_KEY
+    (
+        puzzle,
+        graph,
+        cand_programs,
+        time_limit,
+        strict_only,
+        max_retries,
+        cp_workers,
+        seed,
+        trials,
+        allow_remat,
+        max_nodes,
+        max_recipes,
+        max_programs,
+        max_cross_per_node,
+        enable_pass2,
+        bin_path_str,
+    ) = task
+    key = (bin_path_str, trials, seed)
+    if _WORKER_SCHEDULER is None or _WORKER_SCHEDULER_KEY != key:
+        if _WORKER_SCHEDULER is not None:
+            _WORKER_SCHEDULER.close()
+        _WORKER_SCHEDULER = DagSchedulerClient(
+            binary_path=bin_path_str, trials=trials, seed=seed
+        )
+        _WORKER_SCHEDULER_KEY = key
+
+    aug_key = (bin_path_str, max_nodes, max_recipes, max_programs, max_cross_per_node)
+    if enable_pass2 and (_WORKER_AUGMENTER is None or _WORKER_AUGMENTER_KEY != aug_key):
+        if _WORKER_AUGMENTER is not None:
+            _WORKER_AUGMENTER.close()
+        _WORKER_AUGMENTER = DagAugmentClient(
+            binary_path=bin_path_str,
+            max_nodes=max_nodes,
+            max_recipes=max_recipes,
+            max_programs=max_programs,
+            max_cross_per_node=max_cross_per_node,
+        )
+        _WORKER_AUGMENTER_KEY = aug_key
+
+    return _solve_puzzle_two_pass(
+        puzzle,
+        graph,
+        cand_programs,
+        time_limit=time_limit,
+        strict_only=strict_only,
+        max_retries=max_retries,
+        cp_workers=cp_workers,
+        seed=seed,
+        trials=trials,
+        allow_remat=allow_remat,
+        max_nodes=max_nodes,
+        max_recipes=max_recipes,
+        max_programs=max_programs,
+        max_cross_per_node=max_cross_per_node,
+        enable_pass2=enable_pass2,
         scheduler=_WORKER_SCHEDULER,
+        augmenter=_WORKER_AUGMENTER if enable_pass2 else None,
         binary_path=bin_path_str,
     )
 
@@ -815,18 +1116,19 @@ def recombine_puzzles(
     time_per_puzzle: float = 5.0,
     workers: int | None = None,
     cp_workers: int | None = None,
-    max_nodes: int = 1400,
-    max_recipes: int = 6500,
-    max_programs: int = 16,
-    max_cross_per_node: int = 12,
+    max_nodes: int = 1800,
+    max_recipes: int = 9500,
+    max_programs: int = 24,
+    max_cross_per_node: int = 16,
     strict_only: bool = True,
     max_retries: int = 2,
     seed: int = 42,
     trials: int = 128,
     allow_remat: bool = True,
+    enable_pass2: bool = True,
     binary_path: str | Path | None = None,
 ) -> tuple[list[Program], list[dict[str, Any]]]:
-    """Run full augment -> CP-SAT -> schedule -> verify pipeline across a batch of puzzles."""
+    """Run full augment -> CP-SAT (with Pass-2 refinement on wins) -> schedule -> verify pipeline."""
     if not puzzles:
         return [], []
     bin_path = _resolve_binary(binary_path)
@@ -856,15 +1158,27 @@ def recombine_puzzles(
 
     results: list[dict[str, Any]] = []
     if eff_workers == 1:
-        with DagSchedulerClient(binary_path=bin_path, trials=trials, seed=seed) as sched:
-            for idx, (puzzle, graph) in enumerate(zip(puzzles, graphs)):
+        with (
+            DagSchedulerClient(binary_path=bin_path, trials=trials, seed=seed) as sched,
+            DagAugmentClient(
+                binary_path=bin_path,
+                max_nodes=max_nodes,
+                max_recipes=max_recipes,
+                max_programs=max_programs,
+                max_cross_per_node=max_cross_per_node,
+            ) as aug_client,
+        ):
+            for idx, (puzzle, graph, cand_progs) in enumerate(
+                zip(puzzles, graphs, programs_per_puzzle)
+            ):
                 if not graph.get("valid"):
                     raise RuntimeError(
                         f"Augment failed for {puzzle.id}: {graph.get('error', 'unknown')}"
                     )
-                res = solve_recipe_graph_cpsat(
+                res = _solve_puzzle_two_pass(
                     puzzle,
                     graph,
+                    cand_progs,
                     time_limit=time_per_puzzle,
                     strict_only=strict_only,
                     max_retries=max_retries,
@@ -872,13 +1186,21 @@ def recombine_puzzles(
                     seed=seed + idx,
                     trials=trials,
                     allow_remat=allow_remat,
+                    max_nodes=max_nodes,
+                    max_recipes=max_recipes,
+                    max_programs=max_programs,
+                    max_cross_per_node=max_cross_per_node,
+                    enable_pass2=enable_pass2,
                     scheduler=sched,
+                    augmenter=aug_client if enable_pass2 else None,
                     binary_path=bin_path,
                 )
                 results.append(res)
     else:
         tasks = []
-        for idx, (puzzle, graph) in enumerate(zip(puzzles, graphs)):
+        for idx, (puzzle, graph, cand_progs) in enumerate(
+            zip(puzzles, graphs, programs_per_puzzle)
+        ):
             if not graph.get("valid"):
                 raise RuntimeError(
                     f"Augment failed for {puzzle.id}: {graph.get('error', 'unknown')}"
@@ -887,6 +1209,7 @@ def recombine_puzzles(
                 (
                     puzzle,
                     graph,
+                    list(cand_progs),
                     time_per_puzzle,
                     strict_only,
                     max_retries,
@@ -894,6 +1217,11 @@ def recombine_puzzles(
                     seed + idx,
                     trials,
                     allow_remat,
+                    max_nodes,
+                    max_recipes,
+                    max_programs,
+                    max_cross_per_node,
+                    enable_pass2,
                     str(bin_path),
                 )
             )
@@ -1067,41 +1395,84 @@ def load_basins_archive_jsonl(
     return out
 
 
+def _dataset_prefix_of_id(pid: str) -> str | None:
+    """Return canonical dataset prefix ('practice_' or 'scored_') when present."""
+    if pid.startswith("practice_"):
+        return "practice_"
+    if pid.startswith("scored_"):
+        return "scored_"
+    return None
+
+
 def discover_auto_basins(
     puzzles: Sequence[Puzzle],
     *,
     runs_dir: str | Path = "runs",
-    max_archives: int = 6,
+    max_archives: int = 8,
 ) -> list[Path]:
-    """Auto-discover up to `max_archives` most recent `runs/*_cpp_backbone/basins_archive.jsonl`
-    files whose puzzle IDs match `puzzles`."""
+    """Dataset-safe auto-discovery of up to `max_archives` most recent backbone basin archives
+    scanning BOTH `runs/*_cpp_backbone/basins_archive.jsonl` AND `runs/basins_backbone_*.jsonl`.
+
+    Peeks at the first line's `"id"` and strictly skips archives belonging to a different dataset
+    (e.g., never loads `practice_*` archives when running on `scored_*` puzzles).
+    """
     expected_ids = {p.id for p in puzzles}
+    if not expected_ids:
+        return []
+    expected_prefixes = {
+        pref for pid in expected_ids if (pref := _dataset_prefix_of_id(pid)) is not None
+    }
     runs_path = Path(runs_dir)
     if not runs_path.is_dir():
         return []
+
+    raw_candidates: list[Path] = []
+    seen_res: set[Path] = set()
+    for pat in ("*_cpp_backbone/basins_archive.jsonl", "basins_backbone_*.jsonl"):
+        for p in runs_path.glob(pat):
+            if p.is_file():
+                rp = p.resolve()
+                if rp not in seen_res:
+                    seen_res.add(rp)
+                    raw_candidates.append(p)
+
+    # Sort newest first (mtime descending, tie-break by path name descending)
     candidates = sorted(
-        runs_path.glob("*_cpp_backbone/basins_archive.jsonl"),
-        key=lambda p: p.parent.name,
+        raw_candidates,
+        key=lambda p: (p.stat().st_mtime_ns, p.parent.name, p.name),
         reverse=True,
     )
+
     selected: list[Path] = []
     for arch_p in candidates:
         if len(selected) >= max_archives:
             break
-        if not arch_p.is_file():
-            continue
         try:
+            first_id: str | None = None
             matched = False
+            dataset_conflict = False
             with arch_p.open("r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
                         continue
                     rec = json.loads(line)
-                    if rec.get("id") in expected_ids:
+                    rid = rec.get("id")
+                    if not isinstance(rid, str):
+                        continue
+                    if first_id is None:
+                        first_id = rid
+                        first_pref = _dataset_prefix_of_id(first_id)
+                        if expected_prefixes and first_pref is not None and first_pref not in expected_prefixes:
+                            dataset_conflict = True
+                            break
+                        if expected_prefixes and first_pref is None and first_id not in expected_ids:
+                            dataset_conflict = True
+                            break
+                    if rid in expected_ids:
                         matched = True
                         break
-            if matched:
+            if not dataset_conflict and matched:
                 selected.append(arch_p)
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             continue
@@ -1155,7 +1526,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--auto-runs",
         action="store_true",
-        help="Auto-select diverse valid runs in runs/ matching the puzzle dataset (best first), plus up to 6 recent backbone basin archives.",
+        help="Auto-select diverse valid runs in runs/ matching the puzzle dataset (best first), plus up to 8 recent dataset-matched backbone basin archives.",
     )
     parser.add_argument(
         "--output",
@@ -1197,26 +1568,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-nodes",
         type=int,
-        default=1400,
-        help="Max unique union values per puzzle Recipe Graph (default: 1400, hard cap 2400).",
+        default=1800,
+        help="Max unique union values per puzzle Recipe Graph (default: 1800, hard cap 3000).",
     )
     parser.add_argument(
         "--max-recipes",
         type=int,
-        default=6500,
-        help="Max recipes per puzzle Recipe Graph (default: 6500).",
+        default=9500,
+        help="Max recipes per puzzle Recipe Graph (default: 9500).",
     )
     parser.add_argument(
         "--max-programs",
         type=int,
-        default=16,
-        help="Max diverse input programs selected per puzzle in augment mode (default: 16).",
+        default=24,
+        help="Max diverse input programs selected per puzzle in augment mode (default: 24).",
     )
     parser.add_argument(
         "--max-cross-per-node",
         type=int,
-        default=12,
-        help="Max newly discovered cross-recipes kept per output node (default: 12).",
+        default=16,
+        help="Max newly discovered cross-recipes kept per output node (default: 16).",
     )
     parser.add_argument(
         "--strict-only",
@@ -1229,6 +1600,12 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Enable automatic 1-op live-range-splitting rematerialization fallback when DAG hits live >= 49 (default: True).",
+    )
+    parser.add_argument(
+        "--pass2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable automatic 2-Pass iterative CP-SAT refinement on strict wins when >= 35%% budget remains (default: True).",
     )
     parser.add_argument(
         "--max-retries",
@@ -1309,7 +1686,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seen_archive_paths.add(rbp)
                 basin_archive_paths.append(bp)
     if args.auto_runs:
-        for bp in discover_auto_basins(all_puzzles, runs_dir=args.runs_dir, max_archives=6):
+        for bp in discover_auto_basins(all_puzzles, runs_dir=args.runs_dir, max_archives=8):
             rbp = bp.resolve()
             if rbp not in seen_archive_paths:
                 seen_archive_paths.add(rbp)
@@ -1435,6 +1812,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=args.seed,
         trials=args.trials,
         allow_remat=args.remat,
+        enable_pass2=args.pass2,
         binary_path=args.binary,
     )
     elapsed_sec = time.perf_counter() - t0
@@ -1446,6 +1824,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     per_puzzle_stats: dict[str, dict[str, Any]] = {}
     remat_compiled_wins = 0
     archive_basin_wins = 0
+    pass2_wins = 0
 
     for puzzle, new_prog, diag in zip(selected, recombined_progs, diags):
         inc_len = incumbent_counts[puzzle.id]
@@ -1459,6 +1838,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             cpsat_improved.append((puzzle.id, inc_len, new_len))
             if diag.get("used_remat"):
                 remat_compiled_wins += 1
+            if diag.get("pass2_improved"):
+                pass2_wins += 1
             arch_only = archive_only_vals_by_id.get(puzzle.id)
             if arch_only:
                 win_vals = _simulate_program_values(puzzle, new_prog)
@@ -1486,6 +1867,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "used_spill": diag["used_spill"],
             "used_remat": diag.get("used_remat", False),
             "remat_clones": diag.get("remat_clones", 0),
+            "pass2_improved": bool(diag.get("pass2_improved", False)),
+            "pass2_saved": int(diag.get("pass2_saved", 0)),
             "used_archive_basin": used_archive_basin,
             "elapsed_sec": diag["elapsed_sec"],
             "family": puzzle.family,
@@ -1570,6 +1953,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cpsat_improved_count": len(cpsat_improved),
         "remat_compiled_wins": remat_compiled_wins,
         "archive_basin_wins": archive_basin_wins,
+        "pass2_wins": pass2_wins,
         "mean_instructions": round(statistics.mean(final_counts), 2) if final_counts else 0.0,
         "median_instructions": round(statistics.median(final_counts), 2) if final_counts else 0.0,
         "min_instructions": min(final_counts) if final_counts else 0,
@@ -1588,6 +1972,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "max_cross_per_node": args.max_cross_per_node,
             "strict_only": args.strict_only,
             "remat": args.remat,
+            "pass2": args.pass2,
             "max_retries": args.max_retries,
             "trials": args.trials,
             "seed": args.seed,
@@ -1644,7 +2029,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(
         f"Archive basins loaded: {total_archive_basins_loaded} ({len(basin_archive_paths)} file(s)) | "
-        f"archive_basin_wins={archive_basin_wins} | remat_compiled_wins={remat_compiled_wins}"
+        f"archive_basin_wins={archive_basin_wins} | pass2_wins={pass2_wins} | remat_compiled_wins={remat_compiled_wins}"
     )
     print(
         f"Max ops: {report.max_instructions} | Max bytes: {report.max_bytes:,} | Out: {out_csv}"

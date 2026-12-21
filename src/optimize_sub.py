@@ -599,6 +599,7 @@ def optimize_programs(
     total_archived_basins = 0
     basin_wins: dict[str, int] = {
         "core_surgery": 0,
+        "ft_skeleton": 0,
         "prefix_inversion": 0,
         "backbone_sa": 0,
         "polish": 0,

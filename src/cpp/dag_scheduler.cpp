@@ -1875,7 +1875,7 @@ static ScheduleResult schedule_dag_to_48(const Puzzle& p, const std::vector<DagN
 // ============================================================================
 
 struct FastValMap {
-    static constexpr size_t CAP = 16384;  // Power of 2, > 6x max_nodes (<= 2400)
+    static constexpr size_t CAP = 32768;  // Power of 2, > 10x max_nodes (<= 3000)
     static constexpr size_t MASK = CAP - 1;
     std::array<uint64_t, CAP> keys{};
     std::array<int32_t, CAP> vals{};
@@ -1923,9 +1923,53 @@ static inline u64 pack_recipe_key(uint16_t a, uint16_t b, uint8_t op, uint16_t o
            static_cast<u64>(b);
 }
 
+static void compute_prog_step_metrics(const Puzzle& p, const std::vector<Instr>& prog,
+                                      int& ft_step_out, int& half_step_out) {
+    ft_step_out = 0;
+    half_step_out = 0;
+    const int R = p.registers;
+    if (R <= 0 || R > 64 || static_cast<int>(p.starting_values.size()) > R) return;
+    std::unordered_set<i64> sv_set(p.starting_values.begin(), p.starting_values.end());
+    std::unordered_set<i64> rem;
+    for (i64 t : p.targets) {
+        if (!sv_set.count(t)) rem.insert(t);
+    }
+    const int NT = static_cast<int>(rem.size());
+    if (NT == 0) return;
+    const int half_need = (NT + 1) / 2;
+
+    std::array<i64, 64> regs{};
+    std::array<bool, 64> def{};
+    for (size_t i = 0; i < p.starting_values.size(); ++i) {
+        regs[i] = p.starting_values[i];
+        def[i] = true;
+    }
+    int hits = 0;
+    ft_step_out = static_cast<int>(prog.size());
+    half_step_out = static_cast<int>(prog.size());
+    for (size_t k = 0; k < prog.size(); ++k) {
+        const Instr& ins = prog[k];
+        if (ins.op > 3 || ins.i >= R || ins.j >= R || ins.d >= R || !def[ins.i] || !def[ins.j]) return;
+        i64 res = 0;
+        if (!eval_op_safe(ins.op, regs[ins.i], regs[ins.j], p.value_limit, res)) return;
+        regs[ins.d] = res;
+        def[ins.d] = true;
+        auto it = rem.find(res);
+        if (it != rem.end()) {
+            rem.erase(it);
+            ++hits;
+            if (hits == 1) ft_step_out = static_cast<int>(k);
+            if (hits == half_need) half_step_out = static_cast<int>(k);
+        }
+    }
+}
+
 struct LiftedProg {
     int orig_idx = 0;
     int prog_len = 0;
+    int ft_step = 0;
+    int half_step = 0;
+    bool is_prefix_adv = false;
     std::vector<Instr> prog;
     std::vector<DagNode> dag;
     std::vector<int> depth;
@@ -1965,10 +2009,10 @@ static AugmentResult augment_recipe_graph(
 ) {
     AugmentResult res;
     res.num_input_programs = static_cast<int>(input_progs.size());
-    max_nodes = std::max(32, std::min(max_nodes, 2400));
-    max_recipes = std::max(64, std::min(max_recipes, 20000));
-    max_programs = std::max(1, std::min(max_programs, 32));
-    max_cross_per_node = std::max(0, std::min(max_cross_per_node, 48));
+    max_nodes = std::max(32, std::min(max_nodes, 3000));
+    max_recipes = std::max(64, std::min(max_recipes, 30000));
+    max_programs = std::max(1, std::min(max_programs, 48));
+    max_cross_per_node = std::max(0, std::min(max_cross_per_node, 64));
 
     // Step 1: Validate & lift all input programs
     std::vector<LiftedProg> lifted;
@@ -1983,6 +2027,7 @@ static AugmentResult augment_recipe_graph(
         LiftedProg lp;
         lp.orig_idx = static_cast<int>(k);
         lp.prog_len = static_cast<int>(input_progs[k].size());
+        compute_prog_step_metrics(p, input_progs[k], lp.ft_step, lp.half_step);
         lp.prog = input_progs[k];
         lp.dag = std::move(dag);
 
@@ -2042,9 +2087,18 @@ static AugmentResult augment_recipe_graph(
         }
     }
 
-    // Step 3: Diversity-aware greedy selection: ALWAYS keep best_idx first, then maximize
-    //         value_set_novelty - 0.15 * (len - best_len) so genuinely diverse +2..+10 basins
-    //         are prioritized over near-duplicate copies of the incumbent!
+    // Step 3: Diversity-aware greedy selection with Prefix-Advantage priority:
+    //         ALWAYS keep best_idx first, then maximize novelty (+ 0.35 bonus for clean-prefix
+    //         donors with half_step < inc_half_step or ft_step < inc_ft_step) minus length penalty!
+    const int best_ft_step = lifted[best_idx].ft_step;
+    const int best_half_step = lifted[best_idx].half_step;
+    for (size_t i = 0; i < lifted.size(); ++i) {
+        if (i == best_idx) continue;
+        if (lifted[i].half_step < best_half_step || lifted[i].ft_step < best_ft_step) {
+            lifted[i].is_prefix_adv = true;
+        }
+    }
+
     std::vector<size_t> selected_ids;
     selected_ids.push_back(best_idx);
     std::vector<uint8_t> chosen(lifted.size(), 0);
@@ -2062,8 +2116,10 @@ static AugmentResult augment_recipe_graph(
             for (uint64_t v : lifted[i].val_set) {
                 if (union_vals.find(v) == union_vals.end()) ++novel;
             }
-            double sc = static_cast<double>(novel) -
-                        0.15 * static_cast<double>(std::max(0, lifted[i].prog_len - best_prog_len));
+            const bool p_adv = (novel > 0 && lifted[i].is_prefix_adv);
+            const double bonus = p_adv ? (0.35 * static_cast<double>(std::max<size_t>(1, lifted[i].val_set.size()))) : 0.0;
+            const double len_pen = (p_adv ? 0.05 : 0.15) * static_cast<double>(std::max(0, lifted[i].prog_len - best_prog_len));
+            double sc = static_cast<double>(novel) + bonus - len_pen;
             if (sc > best_sc + 1e-9 ||
                 (std::abs(sc - best_sc) <= 1e-9 && pick >= 0 && lifted[i].prog_len < lifted[pick].prog_len)) {
                 best_sc = sc;
@@ -2123,16 +2179,26 @@ static AugmentResult augment_recipe_graph(
     }
 
     // 4c. Add other selected programs via ancestor-closed priority insertion
-    //     Reserve a small slice for fast 2-op bridge nodes when multiple basins exist.
+    //     Reserve a slice (up to 96 nodes) for fast 2-op bridge nodes when multiple basins exist.
     const int bridge_reserve =
         (selected_ids.size() >= 2 && max_cross_per_node > 0 && eff_max_nodes >= 200)
-            ? std::min(48, std::max(0, (eff_max_nodes - static_cast<int>(nodes.size())) / 8))
+            ? std::min(96, std::max(0, (eff_max_nodes - static_cast<int>(nodes.size())) / 7))
             : 0;
     const int base_node_cap = std::max(static_cast<int>(nodes.size()), eff_max_nodes - bridge_reserve);
 
+    // Prioritize Prefix-Advantage donors right after P_best so their clean prefix nodes always fit!
+    std::vector<size_t> insert_order;
+    insert_order.reserve(selected_ids.size());
     for (size_t si = 1; si < selected_ids.size(); ++si) {
+        if (lifted[selected_ids[si]].is_prefix_adv) insert_order.push_back(selected_ids[si]);
+    }
+    for (size_t si = 1; si < selected_ids.size(); ++si) {
+        if (!lifted[selected_ids[si]].is_prefix_adv) insert_order.push_back(selected_ids[si]);
+    }
+
+    for (size_t lid : insert_order) {
         if (static_cast<int>(nodes.size()) >= base_node_cap) break;
-        const LiftedProg& lp = lifted[selected_ids[si]];
+        const LiftedProg& lp = lifted[lid];
 
         // Count how many new values this whole program brings
         int new_cnt = 0;
@@ -2194,6 +2260,7 @@ static AugmentResult augment_recipe_graph(
     const int N = static_cast<int>(nodes.size());
     std::vector<uint8_t> is_target(N, 0);
     std::vector<uint8_t> in_best(N, 0);
+    std::vector<uint8_t> in_prefix_adv(N, 0);
     std::vector<int> node_freq(N, 0);
     for (int i = 0; i < N; ++i) {
         if (target_set.find(nodes[i]) != target_set.end()) is_target[i] = 1;
@@ -2203,6 +2270,14 @@ static AugmentResult augment_recipe_graph(
     for (size_t i = 0; i < best_lp.dag.size(); ++i) {
         int nid = val_map.find(best_lp.dag[i].val);
         if (nid >= 0) in_best[nid] = 1;
+    }
+    for (size_t si = 1; si < selected_ids.size(); ++si) {
+        const LiftedProg& lp = lifted[selected_ids[si]];
+        if (!lp.is_prefix_adv) continue;
+        for (size_t i = n_sv; i < lp.dag.size(); ++i) {
+            int nid = val_map.find(lp.dag[i].val);
+            if (nid >= n_s && !in_best[nid]) in_prefix_adv[nid] = 1;
+        }
     }
 
     // Step 5: Collect ALL original recipes from ALL valid lifted programs whose endpoints lie in U
@@ -2380,10 +2455,10 @@ static AugmentResult augment_recipe_graph(
     }
 
     // Step 6B: Fast 2-Op Bridge Recipe Synthesis ((u op1 v) op2 z = target_or_hub)
-    //          Strictly bounded (< 15ms/puzzle, <= 48 bridge nodes) to link new-basin prefixes
-    //          to incumbent suffixes & high-fanout hubs!
+    //          Strictly bounded (<= 96 bridge nodes), prioritizing bridges that connect
+    //          Prefix-Advantage archive basin nodes to target cones of the incumbent!
     std::vector<RecipeEntry> bridge_recipes;
-    const int bridge_slots = std::min(48, std::max(0, eff_max_nodes - static_cast<int>(nodes.size())));
+    const int bridge_slots = std::min(96, std::max(0, eff_max_nodes - static_cast<int>(nodes.size())));
     if (max_cross_per_node > 0 && selected_ids.size() >= 2 && bridge_slots > 0) {
         // Compute fanout of each node in P_best to identify high-fanout incumbent hubs
         std::vector<int> best_fanout(N, 0);
@@ -2393,36 +2468,36 @@ static AugmentResult augment_recipe_graph(
             if (re.b != re.a) ++best_fanout[re.b];
         }
 
-        // Select up to 64 targets & high-fanout hubs W
+        // Select up to 80 targets & high-fanout hubs W (prioritizing incumbent target cones)
         std::vector<int> w_nodes;
-        w_nodes.reserve(64);
+        w_nodes.reserve(80);
         {
             std::vector<std::pair<double, int>> w_cands;
             for (int w = n_s; w < N; ++w) {
                 if (!is_target[w] && best_fanout[w] < 2) continue;
                 double sc = (is_target[w] ? 500.0 : 0.0) +
                             static_cast<double>(best_fanout[w]) * 45.0 +
-                            static_cast<double>(in_best[w]) * 30.0 -
+                            static_cast<double>(in_best[w]) * 45.0 -
                             static_cast<double>(cross_by_out[w].size()) * 12.0;
                 w_cands.push_back({sc, w});
             }
             std::sort(w_cands.begin(), w_cands.end(), [](const auto& x, const auto& y) {
                 return (x.first != y.first) ? (x.first > y.first) : (x.second < y.second);
             });
-            for (size_t i = 0; i < std::min<size_t>(w_cands.size(), 64); ++i) w_nodes.push_back(w_cands[i].second);
+            for (size_t i = 0; i < std::min<size_t>(w_cands.size(), 80); ++i) w_nodes.push_back(w_cands[i].second);
         }
 
-        // Select up to 80 A_pool nodes (starting values + low-depth cross-basin nodes + high-freq hubs)
+        // Select up to 104 A_pool nodes (starting values + Prefix-Advantage basin nodes + low-depth cross-basin nodes)
         std::vector<int> a_pool;
-        a_pool.reserve(80);
+        a_pool.reserve(104);
         {
             std::vector<uint8_t> in_ap(N, 0);
-            for (int s = 0; s < n_s && static_cast<int>(a_pool.size()) < 80; ++s) {
+            for (int s = 0; s < n_s && static_cast<int>(a_pool.size()) < 104; ++s) {
                 in_ap[s] = 1; a_pool.push_back(s);
             }
             std::vector<std::pair<double, int>> ac;
             for (int u = n_s; u < N; ++u) {
-                double sc = (!in_best[u] ? 90.0 : 25.0) +
+                double sc = (in_prefix_adv[u] ? 160.0 : (!in_best[u] ? 90.0 : 25.0)) +
                             static_cast<double>(node_freq[u]) * 12.0 -
                             static_cast<double>(min_depth[u]) * 7.0;
                 ac.push_back({sc, u});
@@ -2431,24 +2506,24 @@ static AugmentResult augment_recipe_graph(
                 return (x.first != y.first) ? (x.first > y.first) : (x.second < y.second);
             });
             for (const auto& [sc, u] : ac) {
-                if (static_cast<int>(a_pool.size()) >= 80) break;
+                if (static_cast<int>(a_pool.size()) >= 104) break;
                 if (!in_ap[u]) { in_ap[u] = 1; a_pool.push_back(u); }
             }
         }
 
-        // Select up to 128 Z_pool partner nodes (starting values + high-freq & cross-basin nodes)
+        // Select up to 160 Z_pool partner nodes (starting values + Prefix-Advantage + high-freq hubs)
         std::vector<int> z_pool;
-        z_pool.reserve(128);
+        z_pool.reserve(160);
         {
             std::vector<uint8_t> in_zp(N, 0);
-            for (int s = 0; s < n_s && static_cast<int>(z_pool.size()) < 128; ++s) {
+            for (int s = 0; s < n_s && static_cast<int>(z_pool.size()) < 160; ++s) {
                 in_zp[s] = 1; z_pool.push_back(s);
             }
             std::vector<std::pair<double, int>> zc;
             for (int u = n_s; u < N; ++u) {
                 double sc = static_cast<double>(node_freq[u]) * 18.0 +
                             static_cast<double>(best_fanout[u]) * 14.0 +
-                            (!in_best[u] ? 35.0 : 20.0) -
+                            (in_prefix_adv[u] ? 95.0 : (!in_best[u] ? 35.0 : 20.0)) -
                             static_cast<double>(min_depth[u]) * 3.0;
                 zc.push_back({sc, u});
             }
@@ -2456,7 +2531,7 @@ static AugmentResult augment_recipe_graph(
                 return (x.first != y.first) ? (x.first > y.first) : (x.second < y.second);
             });
             for (const auto& [sc, u] : zc) {
-                if (static_cast<int>(z_pool.size()) >= 128) break;
+                if (static_cast<int>(z_pool.size()) >= 160) break;
                 if (!in_zp[u]) { in_zp[u] = 1; z_pool.push_back(u); }
             }
         }
@@ -2467,35 +2542,39 @@ static AugmentResult augment_recipe_graph(
             uint16_t u = 0, v = 0;
             uint8_t op1 = 0;
             uint8_t cross_flag = 0;
+            uint8_t p_adv_flag = 0;
             int depth = INF_INT;
         };
-        constexpr size_t MID_CAP = 65536;
+        constexpr size_t MID_CAP = 131072;
         constexpr size_t MID_MASK = MID_CAP - 1;
         std::vector<MidInfo> mid_tab(MID_CAP);
         size_t mid_count = 0;
 
         auto insert_mid = [&](uint64_t mv, int u, int v, uint8_t op1) {
-            if (mid_count >= 28000) return;
+            if (mid_count >= 38000) return;
             if (val_map.find(mv) >= 0) return;
             if ((op1 == OP_ADD || op1 == OP_MUL) && u > v) std::swap(u, v);
             int d = 1 + std::max(min_depth[u], min_depth[v]);
             uint8_t cf = ((!in_best[u] || !in_best[v]) ? 1 : 0);
+            uint8_t paf = ((in_prefix_adv[u] || in_prefix_adv[v]) ? 1 : 0);
             size_t idx = static_cast<size_t>(splitmix64(mv)) & MID_MASK;
             while (mid_tab[idx].val != 0) {
                 if (mid_tab[idx].val == mv) {
-                    if (cf > mid_tab[idx].cross_flag ||
-                        (cf == mid_tab[idx].cross_flag && d < mid_tab[idx].depth)) {
+                    if (paf > mid_tab[idx].p_adv_flag ||
+                        (paf == mid_tab[idx].p_adv_flag && cf > mid_tab[idx].cross_flag) ||
+                        (paf == mid_tab[idx].p_adv_flag && cf == mid_tab[idx].cross_flag && d < mid_tab[idx].depth)) {
                         mid_tab[idx].u = static_cast<uint16_t>(u);
                         mid_tab[idx].v = static_cast<uint16_t>(v);
                         mid_tab[idx].op1 = op1;
                         mid_tab[idx].cross_flag = cf;
+                        mid_tab[idx].p_adv_flag = paf;
                         mid_tab[idx].depth = d;
                     }
                     return;
                 }
                 idx = (idx + 1) & MID_MASK;
             }
-            mid_tab[idx] = MidInfo{mv, static_cast<uint16_t>(u), static_cast<uint16_t>(v), op1, cf, d};
+            mid_tab[idx] = MidInfo{mv, static_cast<uint16_t>(u), static_cast<uint16_t>(v), op1, cf, paf, d};
             ++mid_count;
         };
 
@@ -2509,14 +2588,14 @@ static AugmentResult augment_recipe_graph(
             return nullptr;
         };
 
-        for (size_t i = 0; i < a_pool.size() && mid_count < 28000; ++i) {
+        for (size_t i = 0; i < a_pool.size() && mid_count < 38000; ++i) {
             int ui = a_pool[i];
             uint64_t vu = nodes[ui];
             i128 s2 = static_cast<i128>(vu) + static_cast<i128>(vu);
             if (s2 >= 1 && s2 <= vl128) insert_mid(static_cast<uint64_t>(s2), ui, ui, OP_ADD);
             i128 m2 = static_cast<i128>(vu) * static_cast<i128>(vu);
             if (m2 >= 1 && m2 <= vl128) insert_mid(static_cast<uint64_t>(m2), ui, ui, OP_MUL);
-            for (size_t j = i + 1; j < a_pool.size() && mid_count < 28000; ++j) {
+            for (size_t j = i + 1; j < a_pool.size() && mid_count < 38000; ++j) {
                 int vj = a_pool[j];
                 uint64_t vv = nodes[vj];
                 i128 sum = static_cast<i128>(vu) + static_cast<i128>(vv);
@@ -2567,18 +2646,21 @@ static AugmentResult augment_recipe_graph(
 
             bool cross_basin = (mp->cross_flag != 0 || !in_best[z] || !in_best[w]) &&
                                (in_best[w] || in_best[z] || mp->cross_flag != 0);
+            bool prefix_adv_link = (mp->p_adv_flag != 0 || in_prefix_adv[z]) &&
+                                   (in_best[w] || is_target[w]);
             int d_est = 1 + std::max(mp->depth, min_depth[z]);
-            if (!cross_basin && d_est >= min_depth[w]) return;
+            if (!cross_basin && !prefix_adv_link && d_est >= min_depth[w]) return;
 
             double hs = (is_target[w] ? 180.0 : 80.0) +
                         static_cast<double>(best_fanout[w]) * 18.0 +
                         (cross_basin ? 120.0 : 0.0) +
+                        (prefix_adv_link ? 220.0 : 0.0) +
                         static_cast<double>(std::max(0, min_depth[w] - d_est)) * 35.0;
 
             auto it = cand_idx_map.find(mv);
             size_t bci = 0;
             if (it == cand_idx_map.end()) {
-                if (bridge_cands.size() >= 1024) return;
+                if (bridge_cands.size() >= 1536) return;
                 bci = bridge_cands.size();
                 cand_idx_map[mv] = bci;
                 bridge_cands.push_back(BridgeCand{*mp, {}, 0.0});
@@ -3274,10 +3356,10 @@ int main(int argc, char** argv) {
     std::cin.tie(nullptr);
 
     std::string mode;
-    int default_max_nodes = 1400;
-    int default_max_recipes = 6500;
-    int default_max_programs = 16;
-    int default_max_cross_per_node = 12;
+    int default_max_nodes = 1800;
+    int default_max_recipes = 9500;
+    int default_max_programs = 24;
+    int default_max_cross_per_node = 16;
     int default_trials = 128;
     int default_max_remat_clones = 0;
     u64 default_seed = 42ULL;

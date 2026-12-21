@@ -173,30 +173,68 @@ class TestBackboneBasinArchiveExport:
         assert len(lines) == len(puzzles)
 
         total_exported = 0
-        valid_tags = {"core_surgery", "prefix_inversion", "backbone_sa", "polish"}
+        valid_tags = {"core_surgery", "ft_skeleton", "prefix_inversion", "backbone_sa", "polish"}
         for puzzle, best_prog, raw_ln in zip(puzzles, opt_progs, lines):
             best_vr = verify_program(puzzle, best_prog)
             assert best_vr.valid
             best_len = best_vr.instruction_count
             v_best = _extract_non_target_internal_values(puzzle, best_prog)
 
+            # Compute incumbent ft_step and half_step for Tier-2 validation
+            rem_t = set(puzzle.targets) - set(puzzle.starting_values)
+            nt_rem = len(rem_t)
+            half_need = (nt_rem + 1) // 2
+            regs_b: list[int | None] = [None] * puzzle.registers
+            for idx_s, sv in enumerate(puzzle.starting_values):
+                regs_b[idx_s] = sv
+            best_ft, best_half, hits_b = len(best_prog), len(best_prog), 0
+            for st_i, (op, ri, rj, rd) in enumerate(best_prog):
+                a_v, b_v = regs_b[int(ri)], regs_b[int(rj)]
+                assert a_v is not None and b_v is not None
+                rv = a_v + b_v if op == "+" else (a_v - b_v if op == "-" else (a_v * b_v if op == "*" else a_v // b_v))
+                regs_b[int(rd)] = rv
+                if rv in rem_t:
+                    rem_t.remove(rv)
+                    hits_b += 1
+                    if hits_b == 1:
+                        best_ft = st_i
+                    if hits_b == half_need:
+                        best_half = st_i
+
             rec = json.loads(raw_ln)
             assert rec["id"] == puzzle.id
             basins = rec["basins"]
             assert isinstance(basins, list)
-            assert len(basins) <= 4
+            assert len(basins) <= 6
 
             basin_vsets: list[set[int]] = []
+            tier1_cnt = 0
+            tier2_cnt = 0
             for b in basins:
                 total_exported += 1
                 assert b["tag"] in valid_tags
+                assert "half_step" in b and "ft_step" in b
                 b_prog = b["program"]
                 vr = verify_program(puzzle, b_prog)
                 assert vr.valid, f"Archived basin invalid for {puzzle.id}: {vr.error}"
                 assert vr.instruction_count == b["ops"]
-                assert b["ops"] <= best_len + 10, (
-                    f"{puzzle.id} archived basin ops={b['ops']} exceeds best+10={best_len + 10}"
-                )
+                if b["ops"] <= best_len + 10:
+                    tier1_cnt += 1
+                else:
+                    tier2_cnt += 1
+                    assert best_len >= 100, (
+                        f"{puzzle.id} Tier-2 basin exported when best_len={best_len} < 100"
+                    )
+                    assert b["ops"] <= best_len + 24, (
+                        f"{puzzle.id} Tier-2 basin ops={b['ops']} exceeds best+24={best_len + 24}"
+                    )
+                    assert (
+                        int(b["half_step"]) <= best_half - 3
+                        or int(b["ft_step"]) <= best_ft - 4
+                    ), (
+                        f"{puzzle.id} Tier-2 basin lacks prefix advantage: "
+                        f"half={b['half_step']} vs {best_half}, ft={b['ft_step']} vs {best_ft}"
+                    )
                 v_b = _extract_non_target_internal_values(puzzle, b_prog)
                 j_vs_best = _jaccard_distance(v_b, v_best)
                 assert j_vs_best >= 0.20 - 1e-9, (
@@ -208,6 +246,7 @@ class TestBackboneBasinArchiveExport:
                         f"{puzzle.id} archived basins pairwise Jaccard={j_pair:.3f} < 0.20"
                     )
                 basin_vsets.append(v_b)
+            assert tier1_cnt <= 4 and tier2_cnt <= 2
 
         assert total_exported >= 1, "Expected at least 1 diverse verified basin archived across 4 puzzles"
         assert stats_out.get("archived_basins", 0) == total_exported
