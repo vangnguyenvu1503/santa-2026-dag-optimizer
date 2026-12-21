@@ -113,6 +113,7 @@ def optimize_programs(
     ils_kicks: int | None = None,
     sa_iters: int | None = None,
     seed: int | None = None,
+    export_basins: str | Path | None = None,
     extra_args: Sequence[str] = (),
     binary_path: str | Path | None = None,
     timeout_sec: float | None = None,
@@ -448,6 +449,10 @@ def optimize_programs(
             "--seed",
             str(eff_seed),
         ]
+        if is_backbone and export_basins is not None:
+            exp_p = Path(export_basins)
+            exp_p.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--export-basins", str(exp_p)])
     elif is_deep_cong_v2:
         cmd = [
             str(bin_path),
@@ -591,6 +596,7 @@ def optimize_programs(
 
     optimized: list[Program] = []
     total_remat_wins = 0
+    total_archived_basins = 0
     basin_wins: dict[str, int] = {
         "core_surgery": 0,
         "prefix_inversion": 0,
@@ -603,6 +609,8 @@ def optimize_programs(
             raise RuntimeError(
                 f"LNS optimizer output ID mismatch: expected {puzzle.id!r}, got {rec.get('id')!r}"
             )
+        if "archived_basins" in rec:
+            total_archived_basins += int(rec["archived_basins"])
         cand: Program = rec["program"]
         orig_res = verify_program(puzzle, orig_prog)
         cand_res = verify_program(puzzle, cand)
@@ -621,6 +629,7 @@ def optimize_programs(
         stats_out["remat_wins"] = total_remat_wins
         if is_backbone:
             stats_out["basin_wins"] = basin_wins
+            stats_out["archived_basins"] = total_archived_basins
     return optimized
 
 
@@ -774,6 +783,14 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--binary",
         default=None,
         help="Optional explicit path to compiled LNS optimizer binary.",
+    )
+    parser.add_argument(
+        "--export-basins",
+        default=None,
+        help=(
+            "Optional JSONL output path for verified diverse near-best basins "
+            "(backbone engine; defaults to <run_dir>/basins_archive.jsonl)."
+        ),
     )
     return parser
 
@@ -1007,6 +1024,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     t0 = time.perf_counter()
     selected_in_progs = [raw_input_sub[p.id] for p in selected]
     opt_extra_stats: dict[str, Any] = {}
+    export_basins_path: Path | None = None
+    if is_backbone:
+        export_basins_path = (
+            Path(args.export_basins)
+            if args.export_basins
+            else (run_dir / "basins_archive.jsonl")
+        )
     opt_progs = optimize_programs(
         selected,
         selected_in_progs,
@@ -1026,6 +1050,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         ils_kicks=eff_ils_kicks,
         sa_iters=eff_sa_iters,
         seed=eff_seed,
+        export_basins=export_basins_path,
         binary_path=args.binary,
         stats_out=opt_extra_stats,
     )
@@ -1243,6 +1268,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary["remat_wins"] = int(opt_extra_stats.get("remat_wins", 0))
     if is_backbone:
         summary["basin_wins"] = dict(opt_extra_stats.get("basin_wins", {}))
+        summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
+        if export_basins_path is not None:
+            summary["basins_archive"] = str(export_basins_path)
     if family_stats:
         summary["per_family"] = family_stats
 
@@ -1296,7 +1324,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_chokepoint or is_backbone:
         print(f"Rematerialization wins: {summary['remat_wins']}")
     if is_backbone:
-        print(f"Basin wins: {summary['basin_wins']}")
+        print(
+            f"Basin wins: {summary['basin_wins']} | "
+            f"Archived diverse basins: {summary['archived_basins']} "
+            f"({summary.get('basins_archive', '')})"
+        )
     if family_stats:
         print("Per-family breakdown:")
         for fam, st in family_stats.items():
