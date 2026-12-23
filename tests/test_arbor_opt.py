@@ -902,3 +902,317 @@ class TestArborV2CfRatMultiHopDiffGcdAndSurgicalMasks:
         )
         aw = stats.get("arbor_wins", {})
         assert aw.get("arbor_inject", 0) + aw.get("arbor_hybrid", 0) >= 1
+
+
+class TestArborV3WtriOverflowSafeDivAnd3dLll:
+    """Arbor v3 dedicated unit tests:
+    1. Overflow-Safe Difference-Factor W-TRI Proof (6*T_j - 5*T_i + r & 2*T_j - T_i + r near value_limit)
+    2. Exact-Division Orientation WTRI_DIV Proof (T_k = (4*T_j - T_i - 4) / 3)
+    3. Bounded 3D-LLL Scaled-Sum Proof (T_k = 8*(T_i + T_j) +- 48 outside 1 <= a, b <= 6)
+    4. Heavy mixed Mask_WTRI_Cluster Surgical Injection Proof.
+    """
+
+    def test_v3_wtri_overflow_safe_difference_factor_near_vl(self) -> None:
+        """59-bit puzzle with value_limit = max(targets) + 1000 so 6*T_j and 2*T_j STRICTLY
+        overflow vl! Proves arbor v3 materializes T_j + 5*(T_j - T_i) + r and
+        T_j + (T_j - T_i) + r cleanly, beats --no-wtri, and passes verifier.py."""
+        sv = (5, 7, 11, 13)
+        t0 = (1 << 58) + 123456789012345
+        delta = 1000000000000007
+        t1 = t0 + delta
+        t2 = 2 * t1 - t0 + 17         # T_j + (T_j - T_i) + 17 (2*t1 > vl!)
+        t3 = 6 * t2 - 5 * t1 + 1      # T_j + 5*(T_j - T_i) + 1 (6*t2 > vl!)
+        t4 = 2 * t3 - t2 - 19         # T_j + (T_j - T_i) - 19 (2*t3 > vl!)
+        t5 = 6 * t4 - 5 * t3 + 17     # T_j + 5*(T_j - T_i) + 17 (6*t4 > vl!)
+        targets = (t0, t1, t2, t3, t4, t5)
+        vl = max(targets) + 1000
+        assert max(targets).bit_length() == 59
+        assert 2 * t1 > vl and 6 * t2 > vl and 2 * t3 > vl and 6 * t4 > vl
+
+        puzzle = Puzzle(
+            id="arbor_v3_wtri_overflow_safe_59b",
+            starting_values=sv,
+            targets=targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated = BaselineSolver().solve(puzzle)
+        assert verify_program(puzzle, bloated).valid
+
+        opt_no = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-wtri", "--no-mode2", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        opt_wtri = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        vr_no = verify_program(puzzle, opt_no)
+        vr_w = verify_program(puzzle, opt_wtri)
+        assert vr_no.valid, vr_no.error
+        assert vr_w.valid, vr_w.error
+        assert vr_w.instruction_count <= 58, (
+            f"Expected W-TRI difference-factor to compress {len(bloated)} -> <= 58 ops, got {vr_w.instruction_count}"
+        )
+        assert vr_w.instruction_count <= vr_no.instruction_count - 20, (
+            f"Expected W-TRI ({vr_w.instruction_count}) to crush --no-wtri ({vr_no.instruction_count}) by >= 20 ops"
+        )
+
+    def test_v3_wtri_exact_division_orientation_div3(self) -> None:
+        """56-bit puzzle where the tightest weighted relations have c = 3 on the largest target:
+        T_k = (4*T_j - T_i - r) / 3 (e.g. T_2 = (4*T_1 - T_0 - 4) / 3). Proves value-ordered
+        exact-division materialization with zero cycles and strict savings vs --no-wtri."""
+        sv = (3, 7, 11, 17)
+        t0 = (1 << 55) + 98765432101234
+        t1 = t0 + 300000000000017
+        while (4 * t1 - t0 - 4) % 3 != 0:
+            t1 += 1
+        assert (4 * t1 - t0 - 4) % 3 == 0
+        t2 = (4 * t1 - t0 - 4) // 3
+
+        def _next_div3(a: int, b: int) -> int:
+            for r in (4, 5, 6):
+                if (4 * b - a - r) % 3 == 0:
+                    return (4 * b - a - r) // 3
+            raise AssertionError("unreachable")
+
+        t3 = _next_div3(t1, t2)
+        t4 = _next_div3(t2, t3)
+        t5 = _next_div3(t3, t4)
+        targets = (t0, t1, t2, t3, t4, t5)
+        assert targets == tuple(sorted(targets)) and len(set(targets)) == 6
+        assert max(targets).bit_length() == 56
+        vl = 5 * max(targets) + 10000
+
+        puzzle = Puzzle(
+            id="arbor_v3_wtri_div3_56b",
+            starting_values=sv,
+            targets=targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated = BaselineSolver().solve(puzzle)
+        assert verify_program(puzzle, bloated).valid
+
+        opt_no = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-wtri", "--no-mode2", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        opt_wtri = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        vr_no = verify_program(puzzle, opt_no)
+        vr_w = verify_program(puzzle, opt_wtri)
+        assert vr_no.valid, vr_no.error
+        assert vr_w.valid, vr_w.error
+        assert vr_w.instruction_count <= 66, (
+            f"Expected WTRI_DIV to compress {len(bloated)} -> <= 66 ops, got {vr_w.instruction_count}"
+        )
+        assert vr_w.instruction_count <= vr_no.instruction_count - 15, (
+            f"Expected WTRI_DIV ({vr_w.instruction_count}) to crush --no-wtri ({vr_no.instruction_count}) by >= 15 ops"
+        )
+
+    def test_v3_wtri_bounded_3d_lll_scaled_sum(self) -> None:
+        """58-bit 12-target puzzle with scaled-sum relations T_k = 8*(T_i + T_j) +- 48
+        strictly outside 1 <= a, b <= 6. Proves bounded 3D-LLL recovers them cleanly."""
+        sv = (5, 7, 11, 13)
+        # Irrational-like non-AP 53..54-bit base targets (zero CF-RAT/AE_MUL/AE_TRI shortcuts)
+        b0 = 4503599627370497 + 17392846102937
+        b1 = 6180339887498949 + 38291047561823
+        b2 = 8618033988749893 + 91827364501927
+        b3 = 11928374651928371 + 47192837465193
+        # 6 scaled-sum 57..58-bit targets outside 1 <= a, b <= 6: 8*(b_i + b_j) +- 48
+        s0 = 8 * (b0 + b1) + 48
+        s1 = 8 * (b0 + b2) - 48
+        s2 = 8 * (b0 + b3) + 48
+        s3 = 8 * (b1 + b2) - 48
+        s4 = 8 * (b1 + b3) + 48
+        s5 = 8 * (b2 + b3) - 48
+        # 2 small independent targets to make NT = 12 (heavy puzzle condition ops >= 130, n >= 12)
+        e0 = 5 * 7 * 11 + 13
+        e1 = 7 * 11 * 13 + 5
+        targets = tuple(sorted((e0, e1, b0, b1, b2, b3, s0, s1, s2, s3, s4, s5)))
+        assert len(targets) == 12
+        assert max(targets).bit_length() == 58
+        vl = max(targets) * 2 + 100000
+
+        puzzle = Puzzle(
+            id="arbor_v3_3d_lll_scaled_sum_58b",
+            starting_values=sv,
+            targets=targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated = BaselineSolver().solve(puzzle)
+        assert verify_program(puzzle, bloated).valid
+        assert len(bloated) >= 200
+
+        opt_no = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-wtri", "--no-mode2", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        opt_lll = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        vr_no = verify_program(puzzle, opt_no)
+        vr_lll = verify_program(puzzle, opt_lll)
+        assert vr_no.valid, vr_no.error
+        assert vr_lll.valid, vr_lll.error
+        assert vr_lll.instruction_count <= vr_no.instruction_count - 15, (
+            f"Expected 3D-LLL W-TRI ({vr_lll.instruction_count}) to crush --no-wtri ({vr_no.instruction_count}) by >= 15 ops"
+        )
+
+    def test_v3_mixed_mask_wtri_cluster_surgical_injection(self) -> None:
+        """Heavy mixed puzzle: 12 already-tight spread-out independent targets (zero arbor edges)
+        + 6 bloated 56..59-bit 2D W-TRI targets near value_limit. Mode 2 Mask_WTRI_Cluster
+        surgically collapses ONLY the W-TRI cluster preserving independent targets and crushes --no-wtri."""
+        sv = (3, 5, 7, 11, 13, 17, 19, 23)
+        # Build 12 tight, pairwise-unrelated 35..44-bit independent targets (diffs >> 2^26, no CF-RAT/MUL!)
+        # r8..r15 hold powers/products; each independent target uses <= 3 ops.
+        indep_prog: list[list[object]] = [
+            ["*", 7, 7, 8],      # r8  = 23^2 = 529
+            ["*", 8, 8, 9],      # r9  = 23^4 = 279,841
+            ["*", 9, 9, 10],     # r10 = 23^8 = 78,310,985,281 (~37b)
+            ["*", 6, 6, 11],     # r11 = 19^2 = 361
+            ["*", 11, 11, 12],   # r12 = 19^4 = 130,321
+            ["*", 12, 12, 13],   # r13 = 19^8 = 16,983,563,041 (~34b)
+            ["*", 5, 5, 14],     # r14 = 17^2 = 289
+            ["*", 14, 14, 15],   # r15 = 17^4 = 83,521
+            ["*", 15, 15, 16],   # r16 = 17^8 = 6,975,757,441 (~33b)
+            ["*", 4, 4, 17],     # r17 = 13^2 = 169
+            ["*", 17, 17, 18],   # r18 = 13^4 = 28,561
+            ["*", 18, 18, 19],   # r19 = 13^8 = 815,730,721 (~30b)
+        ]
+        # 12 independent targets built cleanly in 2 ops each from {r10, r13, r16, r19} with large spread
+        # Values: 815M, 2.4B, 6.97B, 16.98B, 34.8B, 78.3B, 118.8B, 234.9B, 391.5B, 548.1B, 861.4B, 1.33T
+        reg_vals: dict[int, int] = {i: sv[i] for i in range(len(sv))}
+        for op, i, j, d in indep_prog:
+            reg_vals[int(d)] = reg_vals[int(i)] * reg_vals[int(j)]
+        indep_specs = [
+            (19, 1, 2),   # 13^8 * 5 + 7
+            (16, 0, 1),   # 17^8 * 3 + 5
+            (13, 2, 0),   # 19^8 * 7 + 3
+            (10, 3, 4),   # 23^8 * 11 + 13
+            (19, 11, 5),  # 13^8 * 19^2 + 17
+            (16, 17, 6),  # 17^8 * 13^2 + 19
+            (13, 14, 7),  # 19^8 * 17^2 + 23
+            (10, 17, 1),  # 23^8 * 13^2 + 5
+            (19, 12, 3),  # 13^8 * 19^4 + 11
+            (16, 18, 2),  # 17^8 * 13^4 + 7
+            (13, 15, 4),  # 19^8 * 17^4 + 13
+            (10, 11, 6),  # 23^8 * 19^2 + 19
+        ]
+        indep_targets_list: list[int] = []
+        for idx, (ra, rb, rc) in enumerate(indep_specs):
+            tmp_r = 20 + (idx % 2) * 2
+            dst_r = tmp_r + 1
+            indep_prog.append(["*", ra, rb, tmp_r])
+            indep_prog.append(["+", tmp_r, rc, dst_r])
+            indep_targets_list.append(reg_vals[ra] * reg_vals[rb] + reg_vals[rc])
+        assert len(indep_prog) == 36
+
+        # 6-target 2D W-TRI cluster (56..59-bit, near value_limit; zero CF-RAT/1D-affine shortcuts!)
+        w0 = 36028797018963968 + 12345678901234
+        w1 = 49182736450192837
+        w2 = 2 * w0 + 3 * w1 + 19      # 2D WTRI_ADD
+        w3 = w0 + 4 * w1 - 11          # 2D WTRI_ADD
+        w4 = 2 * w3 - w2 + 19          # WTRI_SUB near vl (2*w3 > vl!)
+        w5 = 6 * w4 - 5 * w3 - 7       # WTRI_SUB near vl (6*w4 > vl!)
+        wtri_targets = (w0, w1, w2, w3, w4, w5)
+        all_targets = tuple(indep_targets_list) + wtri_targets
+        vl = max(all_targets) + 1000
+        assert 2 * w3 > vl and 6 * w4 > vl
+
+        puzzle = Puzzle(
+            id="arbor_v3_mixed_mask_wtri_cluster",
+            starting_values=sv,
+            targets=all_targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="mixed",
+        )
+
+        # Incumbent = tight 36-op independent prefix + bloated binary chains for the 6 W-TRI targets
+        inc_prog = [list(ins) for ins in indep_prog]
+        inc_prog.append(["/", 0, 0, 34])  # r34 = 1
+        for idx, wt in enumerate(wtri_targets):
+            _append_binary_chain(inc_prog, wt, reg_one=34, reg_acc=35 + idx)
+        assert verify_program(puzzle, inc_prog).valid
+        in_len = len(inc_prog)
+        assert in_len >= 430
+
+        stats_wtri: dict[str, Any] = {}
+        opt_no = optimize_programs(
+            [puzzle],
+            [inc_prog],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-wtri", "--no-mode1", "--no-polish"),
+            timeout_sec=30.0,
+        )[0]
+        opt_wtri = optimize_programs(
+            [puzzle],
+            [inc_prog],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=6.0,
+            seed=42,
+            extra_args=("--no-mode1", "--no-polish"),
+            timeout_sec=30.0,
+            stats_out=stats_wtri,
+        )[0]
+        vr_no = verify_program(puzzle, opt_no)
+        vr_w = verify_program(puzzle, opt_wtri)
+        assert vr_no.valid, vr_no.error
+        assert vr_w.valid, vr_w.error
+        assert vr_w.instruction_count <= 95, (
+            f"Expected Mode 2 Mask_WTRI_Cluster to slash {in_len} -> <= 95 ops, got {vr_w.instruction_count}"
+        )
+        assert vr_w.instruction_count <= vr_no.instruction_count - 12, (
+            f"Expected Mask_WTRI_Cluster ({vr_w.instruction_count}) to crush --no-wtri ({vr_no.instruction_count}) by >= 12 ops"
+        )
+        aw = stats_wtri.get("arbor_wins", {})
+        assert aw.get("arbor_inject", 0) + aw.get("arbor_hybrid", 0) >= 1

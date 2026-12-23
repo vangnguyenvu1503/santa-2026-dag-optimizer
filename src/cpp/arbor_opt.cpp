@@ -104,6 +104,7 @@ struct ArborOpts {
     bool enable_layer2 = true;
     bool enable_diff_gcd = true;
     bool enable_tri = true;
+    bool enable_wtri = true;
     bool enable_gcd = true;
     bool enable_polish = true;
     bool enable_remat = true;
@@ -7810,7 +7811,12 @@ enum ArborEdgeKind : uint8_t {
     AE_TRI = 3,   // to = u + u2 + r (u < u2 < to, r signed)
     AE_GCD = 4,   // to = q * G (u is virtual GCD hub G, q >= 2, r = 0)
     AE_DIFF = 5,  // to = u + q * u2 (u is target Ti < to, u2 is virtual G_diff hub, 1 <= q <= 64, r = 0)
+    AE_WTRI = 6,  // wc * to = (+wa*u + wb*u2) | (wb*u2 - wa*u) | (wa*u - wb*u2) + r (val(u) < val(u2) < val(to))
 };
+
+static inline bool is_two_parent_edge(ArborEdgeKind k) {
+    return k == AE_TRI || k == AE_DIFF || k == AE_WTRI;
+}
 
 struct ArborNode {
     i64 val = 0;
@@ -7826,11 +7832,15 @@ struct ArborNode {
 
 struct ArborEdge {
     int u = -1;
-    int u2 = -1;            // second parent for AE_TRI and AE_DIFF (G_diff hub)
+    int u2 = -1;            // second parent for AE_TRI, AE_DIFF (G_diff hub), and AE_WTRI
     int to = -1;
     ArborEdgeKind kind = AE_ADD;
     i64 q = 1;
-    i64 r = 0;              // signed: to = q * val(u) + r, val(u) + val(u2) + r, or val(u) + q * val(u2)
+    i64 r = 0;              // signed: to = q * val(u) + r, val(u) + val(u2) + r, val(u) + q * val(u2), or W-TRI residual
+    i64 wa = 1;             // AE_WTRI: positive coeff of u (val(u) < val(u2) < val(to))
+    i64 wb = 1;             // AE_WTRI: positive coeff of u2
+    i64 wc = 1;             // AE_WTRI: positive exact divisor on to (>= 1)
+    uint8_t wtri_sign = 0;  // AE_WTRI: 0 => wa*u + wb*u2 + r, 1 => wb*u2 - wa*u + r, 2 => wa*u - wb*u2 + r
     bool use_factored = false;
     i64 k_shift = 0;        // to = q * (val(u) + k_shift) + r_shift
     i64 r_shift = 0;
@@ -7851,6 +7861,9 @@ struct ArborGraph {
     int num_l1_rat = 0;
     int num_l2_grand = 0;
     int num_diff_gcd = 0;
+    int num_wtri = 0;
+    int num_wtri_div = 0;
+    int num_wtri_lll = 0;
 };
 
 struct ArborPlan {
@@ -7891,7 +7904,8 @@ static inline double arbor_indep_thresh(i64 val, const BootstrapCatalog& boot, b
 
 static void score_arbor_edge(ArborEdge& e, i64 u_val, i64 vl,
                              const std::unordered_set<i64>& sv_set,
-                             const BootstrapCatalog& boot) {
+                             const BootstrapCatalog& boot,
+                             i64 u2_val = 0) {
     e.use_factored = false;
     e.k_shift = 0;
     e.r_shift = e.r;
@@ -7906,6 +7920,79 @@ static void score_arbor_edge(ArborEdge& e, i64 u_val, i64 vl,
         i64 ar = std::abs(e.r);
         e.raw_cost = 1.0 + (ar == 0 ? 0.0 : (1.0 + arbor_op_est(ar, sv_set, boot)));
         e.is_tight = (ar <= (1LL << 18));
+        e.tight_cost = e.raw_cost;
+        return;
+    }
+    if (e.kind == AE_WTRI) {
+        auto cost_mul = [&](i64 m) -> double {
+            if (m <= 1) return 0.0;
+            if (m == 2) return 1.0;
+            if (m == 3) return sv_set.count(3) ? 1.0 : std::min(2.0, 1.0 + arbor_op_est(3, sv_set, boot));
+            if (m == 4) return sv_set.count(4) ? 1.0 : std::min(2.0, 1.0 + arbor_op_est(4, sv_set, boot));
+            if (m == 8) return sv_set.count(8) ? 1.0 : std::min(3.0, 1.0 + arbor_op_est(8, sv_set, boot));
+            return 1.0 + arbor_op_est(m, sv_set, boot);
+        };
+        i64 ar = std::abs(e.r);
+        double r_cost = (ar == 0) ? 0.0 : (1.0 + arbor_op_est(ar, sv_set, boot));
+        double div_cost = (e.wc <= 1) ? 0.0 : (1.0 + arbor_op_est(e.wc, sv_set, boot));
+        double base_c = 1e9;
+        i64 g = fast_gcd(e.wa, e.wb);
+        if (e.wtri_sign == 0) {
+            if ((e.wa == 2 && e.wb == 1) || (e.wa == 1 && e.wb == 2)) {
+                base_c = 2.0;
+            }
+            if (g > 1) {
+                i64 a2 = e.wa / g, b2 = e.wb / g;
+                double inner_c = (a2 == 1 && b2 == 1) ? 1.0 : (1.0 + cost_mul(a2) + cost_mul(b2));
+                base_c = std::min(base_c, inner_c + cost_mul(g));
+                if (ar > 0 && (ar % g) == 0) {
+                    r_cost = std::min(r_cost, 1.0 + arbor_op_est(ar / g, sv_set, boot));
+                }
+            }
+            base_c = std::min(base_c, 1.0 + cost_mul(e.wa) + cost_mul(e.wb));
+            if (e.wa != e.wb) {
+                i64 mn = std::min(e.wa, e.wb), df = std::abs(e.wa - e.wb);
+                base_c = std::min(base_c, 2.0 + cost_mul(mn) + cost_mul(df));
+            }
+        } else if (e.wtri_sign == 1) {
+            if (e.wb == 2 && e.wa == 1) {
+                base_c = 2.0;
+            } else if (e.wb > e.wa) {
+                base_c = std::min(base_c, 2.0 + cost_mul(e.wb - e.wa) + cost_mul(e.wa));
+            } else if (e.wb < e.wa) {
+                base_c = std::min(base_c, 2.0 + cost_mul(e.wa) + cost_mul(e.wa - e.wb));
+            }
+            if (g > 1) {
+                i64 a2 = e.wa / g, b2 = e.wb / g;
+                double inner_c = (a2 == 1 && b2 == 1) ? 1.0 : (1.0 + cost_mul(b2) + cost_mul(a2));
+                base_c = std::min(base_c, inner_c + cost_mul(g));
+                if (ar > 0 && (ar % g) == 0) {
+                    r_cost = std::min(r_cost, 1.0 + arbor_op_est(ar / g, sv_set, boot));
+                }
+            }
+            if (u2_val <= 0 || static_cast<i128>(e.wb) * static_cast<i128>(u2_val) <= static_cast<i128>(vl)) {
+                base_c = std::min(base_c, 1.0 + cost_mul(e.wb) + cost_mul(e.wa));
+            }
+        } else {
+            if (e.wa > e.wb) {
+                base_c = std::min(base_c, 2.0 + cost_mul(e.wa - e.wb) + cost_mul(e.wb));
+            }
+            if (g > 1) {
+                i64 a2 = e.wa / g, b2 = e.wb / g;
+                double inner_c = 1.0 + cost_mul(a2) + cost_mul(b2);
+                base_c = std::min(base_c, inner_c + cost_mul(g));
+                if (ar > 0 && (ar % g) == 0) {
+                    r_cost = std::min(r_cost, 1.0 + arbor_op_est(ar / g, sv_set, boot));
+                }
+            }
+            if (u_val <= 0 || static_cast<i128>(e.wa) * static_cast<i128>(u_val) <= static_cast<i128>(vl)) {
+                base_c = std::min(base_c, 1.0 + cost_mul(e.wa) + cost_mul(e.wb));
+            }
+        }
+        if (base_c > 1e8) base_c = 6.0;
+        e.raw_cost = base_c + r_cost + div_cost;
+        i64 max_cf = std::max(e.wa, std::max(e.wb, e.wc));
+        e.is_tight = (ar <= (1LL << 18)) && (max_cf <= 8 || ar <= 256);
         e.tight_cost = e.raw_cost;
         return;
     }
@@ -8148,9 +8235,504 @@ static std::vector<DiffGcdHubCand> extract_affine_diff_gcds(
     return out;
 }
 
+// ============================================================================
+// Upgrade 1 (cpp_arbor v3): Exact W-TRI Scanner + Exact-Division Orientation
+//                           + Bounded 3D-LLL Linear Relations
+// ============================================================================
+
+static void run_3d_lll_on_triple(
+    i64 U, i64 V, i64 Tk,
+    std::vector<std::tuple<i64, i64, i64, i64>>& out_vecs) {
+
+    // Basis rows r in {0, 1, 2}: integer coeffs c[r][0..2] and exact linear comb val[r] = c0*U + c1*V + c2*Tk
+    // 4D lattice vector b[r] = (S*c[r][0], S*c[r][1], S*c[r][2], val[r]).
+    const i64 S = std::max<i64>(256LL, Tk >> 27);
+    const long double ldS = static_cast<long double>(S);
+
+    i128 c[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+    i128 val[3] = {static_cast<i128>(U), static_cast<i128>(V), static_cast<i128>(Tk)};
+
+    long double gs[3][4];
+    long double mu[3][3];
+    long double norm2[3];
+
+    auto recompute_gs = [&]() {
+        for (int i = 0; i < 3; ++i) {
+            long double bi[4] = {
+                ldS * static_cast<long double>(c[i][0]),
+                ldS * static_cast<long double>(c[i][1]),
+                ldS * static_cast<long double>(c[i][2]),
+                static_cast<long double>(val[i])
+            };
+            for (int d = 0; d < 4; ++d) gs[i][d] = bi[d];
+            for (int j = 0; j < i; ++j) {
+                mu[i][j] = 0.0L;
+                if (norm2[j] > 1e-18L) {
+                    long double dot = 0.0L;
+                    for (int d = 0; d < 4; ++d) dot += bi[d] * gs[j][d];
+                    mu[i][j] = dot / norm2[j];
+                    for (int d = 0; d < 4; ++d) gs[i][d] -= mu[i][j] * gs[j][d];
+                }
+            }
+            long double n2 = 0.0L;
+            for (int d = 0; d < 4; ++d) n2 += gs[i][d] * gs[i][d];
+            norm2[i] = n2;
+        }
+    };
+
+    recompute_gs();
+    int k = 1;
+    int iters = 0;
+    while (k < 3 && iters < 25) {
+        ++iters;
+        bool changed = false;
+        for (int j = k - 1; j >= 0; --j) {
+            if (std::fabsl(mu[k][j]) > 0.5L) {
+                long double mq = std::nearbyintl(mu[k][j]);
+                if (std::fabsl(mq) > 1e15L) continue;
+                i128 q = static_cast<i128>(static_cast<i64>(mq));
+                if (q != 0) {
+                    for (int m = 0; m < 3; ++m) c[k][m] -= q * c[j][m];
+                    val[k] -= q * val[j];
+                    changed = true;
+                }
+            }
+        }
+        if (changed) recompute_gs();
+
+        if (norm2[k] < (0.75L - mu[k][k - 1] * mu[k][k - 1]) * norm2[k - 1]) {
+            for (int m = 0; m < 3; ++m) std::swap(c[k][m], c[k - 1][m]);
+            std::swap(val[k], val[k - 1]);
+            recompute_gs();
+            k = std::max(1, k - 1);
+        } else {
+            ++k;
+        }
+    }
+
+    auto test_vec = [&](i128 ca, i128 cb, i128 cc, i128 err128) {
+        if (ca == 0 || cb == 0 || cc == 0) return;
+        auto abs128 = [](i128 x) -> u128 { return (x >= 0) ? static_cast<u128>(x) : static_cast<u128>(-x); };
+        u128 aa = abs128(ca), ab = abs128(cb), ac = abs128(cc);
+        u128 M = std::max(aa, std::max(ab, ac));
+        if (M < 7 || M > 16) return;
+        u128 aerr = abs128(err128);
+        if (aerr > (1ULL << 20)) return;
+        // Strict Minkowski guard: M^2 * max(1, err) * 4096 < Tk
+        u128 guard_lhs = M * M * std::max<u128>(1, aerr) * static_cast<u128>(4096);
+        if (guard_lhs >= static_cast<u128>(Tk)) return;
+        // Verify exact identity ca*U + cb*V + cc*Tk == err128
+        i128 chk = ca * static_cast<i128>(U) + cb * static_cast<i128>(V) + cc * static_cast<i128>(Tk);
+        if (chk != err128) return;
+        out_vecs.emplace_back(static_cast<i64>(ca), static_cast<i64>(cb),
+                              static_cast<i64>(cc), static_cast<i64>(err128));
+    };
+
+    for (int r = 0; r < 3; ++r) {
+        test_vec(c[r][0], c[r][1], c[r][2], val[r]);
+    }
+    for (int r1 = 0; r1 < 3; ++r1) {
+        for (int r2 = r1 + 1; r2 < 3; ++r2) {
+            test_vec(c[r1][0] + c[r2][0], c[r1][1] + c[r2][1], c[r1][2] + c[r2][2], val[r1] + val[r2]);
+            test_vec(c[r1][0] - c[r2][0], c[r1][1] - c[r2][1], c[r1][2] - c[r2][2], val[r1] - val[r2]);
+        }
+    }
+}
+
+static void extract_wtri_edges(
+    const Puzzle& p,
+    const std::vector<i64>& uniq_t,
+    const std::vector<int>& l1_rat_node_ids,
+    const std::unordered_set<i64>& sv_set,
+    const BootstrapCatalog& boot,
+    int cur_len,
+    ArborGraph& ag) {
+
+    const int NT = ag.NT;
+    const i64 vl = p.value_limit;
+    if (NT < 3) return;
+
+    static constexpr u64 MAX_WTRI_R = (1ULL << 20);
+
+    // Parent pool: all NT targets + optionally top Layer-1 CF-RAT ancestors (total <= 40), sorted by val asc
+    std::vector<int> pool;
+    pool.reserve(40);
+    for (int i = 0; i < NT; ++i) pool.push_back(i);
+    if (static_cast<int>(pool.size()) < 40 && !l1_rat_node_ids.empty()) {
+        int room = 40 - static_cast<int>(pool.size());
+        int take = std::min(room, std::min(8, static_cast<int>(l1_rat_node_ids.size())));
+        for (int i = 0; i < take; ++i) pool.push_back(l1_rat_node_ids[static_cast<size_t>(i)]);
+    }
+    std::sort(pool.begin(), pool.end(), [&](int a, int b) {
+        if (ag.nodes[static_cast<size_t>(a)].val != ag.nodes[static_cast<size_t>(b)].val) {
+            return ag.nodes[static_cast<size_t>(a)].val < ag.nodes[static_cast<size_t>(b)].val;
+        }
+        return a < b;
+    });
+
+    struct WtriCand {
+        ArborEdge edge;
+        bool is_lll = false;
+    };
+    std::vector<std::vector<WtriCand>> cands_per_t(static_cast<size_t>(NT));
+
+    auto try_register_wtri = [&](int u_id, int u2_id, int to_k,
+                                 i64 wa, i64 wb, i64 wc, uint8_t wsign, i128 r128, bool is_lll) {
+        if (to_k < 0 || to_k >= NT) return;
+        const i64 U = ag.nodes[static_cast<size_t>(u_id)].val;
+        const i64 V = ag.nodes[static_cast<size_t>(u2_id)].val;
+        const i64 Tk = uniq_t[static_cast<size_t>(to_k)];
+        // Strict value-ordered acyclicity: val(u) < val(u2) < val(to)
+        if (!(U < V && V < Tk)) return;
+        if (wa < 1 || wb < 1 || wc < 1) return;
+
+        // Reduce common divisor g = gcd(wa, wb, wc) if g > 1 and r % g == 0
+        i64 g_all = fast_gcd(fast_gcd(wa, wb), wc);
+        if (g_all > 1) {
+            if ((r128 % static_cast<i128>(g_all)) != 0) return;
+            wa /= g_all;
+            wb /= g_all;
+            wc /= g_all;
+            r128 /= static_cast<i128>(g_all);
+        }
+        // Keep existing AE_TRI for unit (1,1,1) sum
+        if (wsign == 0 && wa == 1 && wb == 1 && wc == 1) return;
+
+        u128 ar128 = (r128 >= 0) ? static_cast<u128>(r128) : static_cast<u128>(-r128);
+        if (ar128 > MAX_WTRI_R) return;
+        const i64 r_val = static_cast<i64>(r128);
+        const u64 ar = static_cast<u64>(ar128);
+        const int bl_k = bitlen64(Tk);
+        // Anti-noise residual guard: |r| == 0 OR (|r| <= 2^20 AND bitlen(|r|) <= bitlen(T_k) - 18)
+        if (ar > 0 && bitlen64(static_cast<i64>(ar)) > bl_k - 18) return;
+
+        // Exact __int128 algebraic identity & exact-division verification
+        i128 base128 = 0;
+        if (wsign == 0) base128 = static_cast<i128>(wa) * U + static_cast<i128>(wb) * V;
+        else if (wsign == 1) base128 = static_cast<i128>(wb) * V - static_cast<i128>(wa) * U;
+        else base128 = static_cast<i128>(wa) * U - static_cast<i128>(wb) * V;
+
+        const i128 num128 = base128 + r128;
+        const i128 lhs128 = static_cast<i128>(wc) * static_cast<i128>(Tk);
+        if (num128 != lhs128 || num128 < 1 || num128 > static_cast<i128>(vl)) return;
+        if (wc > 1) {
+            if ((num128 % static_cast<i128>(wc)) != 0 || (num128 / static_cast<i128>(wc)) != static_cast<i128>(Tk)) {
+                return;
+            }
+        }
+
+        // Quick feasibility check that at least one overflow-safe materialization path stays within [1, vl]
+        bool feas = false;
+        if (wsign == 0) {
+            i64 g = fast_gcd(wa, wb);
+            if (static_cast<i128>(wa) * U <= static_cast<i128>(vl) &&
+                static_cast<i128>(wb) * V <= static_cast<i128>(vl)) {
+                feas = true;
+            } else if (g > 1) {
+                i128 inner = static_cast<i128>(wa / g) * U + static_cast<i128>(wb / g) * V;
+                if (inner >= 1 && inner <= static_cast<i128>(vl)) feas = true;
+            }
+        } else if (wsign == 1) {
+            if (wb >= wa) {
+                // Difference-factor (wb - wa)*V + wa*(V - U)
+                if (static_cast<i128>(wb - wa) * V <= static_cast<i128>(vl) &&
+                    static_cast<i128>(wa) * (V - U) <= static_cast<i128>(vl)) {
+                    feas = true;
+                }
+            } else {
+                // wa*(V - U) - (wa - wb)*V OR direct wb*V - wa*U
+                if (static_cast<i128>(wa) * (V - U) <= static_cast<i128>(vl) &&
+                    static_cast<i128>(wa - wb) * V <= static_cast<i128>(vl)) {
+                    feas = true;
+                }
+            }
+            if (!feas && static_cast<i128>(wb) * V <= static_cast<i128>(vl) &&
+                static_cast<i128>(wa) * U <= static_cast<i128>(vl)) {
+                feas = true;
+            }
+        } else {
+            if (wa > wb &&
+                static_cast<i128>(wa - wb) * U <= static_cast<i128>(vl) &&
+                static_cast<i128>(wb) * (V - U) <= static_cast<i128>(vl)) {
+                feas = true;
+            }
+            if (!feas && static_cast<i128>(wa) * U <= static_cast<i128>(vl) &&
+                static_cast<i128>(wb) * V <= static_cast<i128>(vl)) {
+                feas = true;
+            }
+        }
+        if (!feas) return;
+
+        ArborEdge e;
+        e.u = u_id;
+        e.u2 = u2_id;
+        e.to = to_k;
+        e.kind = AE_WTRI;
+        e.q = 1;
+        e.r = r_val;
+        e.wa = wa;
+        e.wb = wb;
+        e.wc = wc;
+        e.wtri_sign = wsign;
+        score_arbor_edge(e, U, vl, sv_set, boot, V);
+
+        auto& vec = cands_per_t[static_cast<size_t>(to_k)];
+        for (auto& ex : vec) {
+            if (ex.edge.u == u_id && ex.edge.u2 == u2_id) {
+                double ex_sc = ex.edge.raw_cost - (ex.edge.r == 0 ? 0.6 : (std::abs(ex.edge.r) <= 64 ? 0.3 : 0.0));
+                double nw_sc = e.raw_cost - (e.r == 0 ? 0.6 : (std::abs(e.r) <= 64 ? 0.3 : 0.0));
+                if (nw_sc + 1e-6 < ex_sc || (std::abs(nw_sc - ex_sc) <= 1e-6 && std::abs(e.r) < std::abs(ex.edge.r))) {
+                    ex.edge = std::move(e);
+                    ex.is_lll = is_lll;
+                }
+                return;
+            }
+        }
+        vec.push_back(WtriCand{std::move(e), is_lll});
+    };
+
+    // Helper: binary search uniq_t > V around est_tk and test both neighbors
+    auto probe_base_for_c = [&](int u_id, int u2_id, i64 V, int start_k,
+                                i64 wa, i64 wb, i64 wc, uint8_t wsign, i128 base128) {
+        if (start_k >= NT) return;
+        const i128 min_base = static_cast<i128>(wc) * static_cast<i128>(V) - static_cast<i128>(MAX_WTRI_R);
+        if (base128 <= min_base) return;
+        const i128 max_base = static_cast<i128>(vl) + static_cast<i128>(MAX_WTRI_R);
+        if (base128 > max_base) return;
+
+        i128 est128 = (base128 + static_cast<i128>(wc) / 2) / static_cast<i128>(wc);
+        if (est128 < 1) est128 = 1;
+        i64 key = (est128 > static_cast<i128>(vl)) ? vl : static_cast<i64>(est128);
+        auto it = std::lower_bound(uniq_t.begin() + start_k, uniq_t.end(), key);
+        int k_cands[2] = {-1, -1};
+        if (it != uniq_t.end()) k_cands[0] = static_cast<int>(it - uniq_t.begin());
+        if (it != uniq_t.begin() + start_k) k_cands[1] = static_cast<int>((it - 1) - uniq_t.begin());
+        for (int ci = 0; ci < 2; ++ci) {
+            int k = k_cands[ci];
+            if (k < start_k || k >= NT) continue;
+            i128 num128 = static_cast<i128>(wc) * static_cast<i128>(uniq_t[static_cast<size_t>(k)]);
+            if (num128 > static_cast<i128>(vl)) continue;
+            i128 r128 = num128 - base128;
+            try_register_wtri(u_id, u2_id, k, wa, wb, wc, wsign, r128, false);
+        }
+    };
+
+    // Forms 1, 2, 3: Exact scan over all pairs (u < u2) in pool across 1 <= a, b <= 6, 1 <= c <= 6
+    const size_t PS = pool.size();
+    for (size_t pi = 0; pi < PS; ++pi) {
+        const int u_id = pool[pi];
+        const i64 U = ag.nodes[static_cast<size_t>(u_id)].val;
+        for (size_t pj = pi + 1; pj < PS; ++pj) {
+            const int u2_id = pool[pj];
+            const i64 V = ag.nodes[static_cast<size_t>(u2_id)].val;
+            if (V <= U) continue;
+
+            // First target strictly > V
+            auto it_start = std::upper_bound(uniq_t.begin(), uniq_t.end(), V);
+            if (it_start == uniq_t.end()) break;
+            const int start_k = static_cast<int>(it_start - uniq_t.begin());
+
+            for (i64 a = 1; a <= 6; ++a) {
+                const i128 aU = static_cast<i128>(a) * U;
+                for (i64 b = 1; b <= 6; ++b) {
+                    const i128 bV = static_cast<i128>(b) * V;
+                    const i64 gab = fast_gcd(a, b);
+
+                    // Form 1 (WTRI_ADD) & Form 3a (WTRI_DIV_ADD): a*U + b*V
+                    {
+                        const i128 base_add = aU + bV;
+                        if (base_add <= static_cast<i128>(vl) + static_cast<i128>(MAX_WTRI_R)) {
+                            if (gab == 1 && !(a == 1 && b == 1)) {
+                                probe_base_for_c(u_id, u2_id, V, start_k, a, b, 1, 0, base_add);
+                            }
+                            if (base_add > static_cast<i128>(2) * V - static_cast<i128>(MAX_WTRI_R)) {
+                                for (i64 c = 2; c <= 6; ++c) {
+                                    if (fast_gcd(gab, c) != 1) continue;
+                                    if (base_add <= static_cast<i128>(c) * V - static_cast<i128>(MAX_WTRI_R)) break;
+                                    probe_base_for_c(u_id, u2_id, V, start_k, a, b, c, 0, base_add);
+                                }
+                            }
+                        }
+                    }
+
+                    // Form 2a (WTRI_SUB) & Form 3b (WTRI_DIV_SUB): b*V - a*U
+                    if (bV > aU) {
+                        const i128 base_sub = bV - aU;
+                        if (base_sub > static_cast<i128>(V) - static_cast<i128>(MAX_WTRI_R) &&
+                            base_sub <= static_cast<i128>(vl) + static_cast<i128>(MAX_WTRI_R)) {
+                            if (gab == 1) {
+                                probe_base_for_c(u_id, u2_id, V, start_k, a, b, 1, 1, base_sub);
+                            }
+                            if (base_sub > static_cast<i128>(2) * V - static_cast<i128>(MAX_WTRI_R)) {
+                                for (i64 c = 2; c <= 6; ++c) {
+                                    if (fast_gcd(gab, c) != 1) continue;
+                                    if (base_sub <= static_cast<i128>(c) * V - static_cast<i128>(MAX_WTRI_R)) break;
+                                    probe_base_for_c(u_id, u2_id, V, start_k, a, b, c, 1, base_sub);
+                                }
+                            }
+                        }
+                    }
+
+                    // Form 2b (WTRI_SUB_REV) & Form 3c (WTRI_DIV_SUB_REV): a*U - b*V (when a > b & a*U > b*V)
+                    if (a > b && aU > bV) {
+                        const i128 base_rev = aU - bV;
+                        if (base_rev > static_cast<i128>(V) - static_cast<i128>(MAX_WTRI_R) &&
+                            base_rev <= static_cast<i128>(vl) + static_cast<i128>(MAX_WTRI_R)) {
+                            if (gab == 1) {
+                                probe_base_for_c(u_id, u2_id, V, start_k, a, b, 1, 2, base_rev);
+                            }
+                            if (base_rev > static_cast<i128>(2) * V - static_cast<i128>(MAX_WTRI_R)) {
+                                for (i64 c = 2; c <= 6; ++c) {
+                                    if (fast_gcd(gab, c) != 1) continue;
+                                    if (base_rev <= static_cast<i128>(c) * V - static_cast<i128>(MAX_WTRI_R)) break;
+                                    probe_base_for_c(u_id, u2_id, V, start_k, a, b, c, 2, base_rev);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Form 4: Bounded 3D-LLL Extension (7 <= max(|a|,|b|,|c|) <= 16)
+    // Runs on heavy puzzles (cur_len >= 130 && NT >= 12) and medium/large >= 40b puzzles (cur_len >= 100 && NT >= 3)
+    if (NT >= 3 && ((cur_len >= 130 && NT >= 12) || (cur_len >= 100 && bitlen64(uniq_t.back()) >= 40))) {
+        struct TriplePick {
+            int prio = 2;
+            int span = 0;
+            int bl_diff = 0;
+            int bl_k = 0;
+            int i = 0, j = 0, k = 0;
+        };
+        std::vector<TriplePick> picks;
+        picks.reserve(128);
+        std::unordered_set<u64> seen_tr;
+
+        auto push_pick = [&](int prio, int i, int j, int k) {
+            if (!(i < j && j < k)) return;
+            int bld = bitlen64(uniq_t[static_cast<size_t>(k)]) - bitlen64(uniq_t[static_cast<size_t>(i)]);
+            if (bld > 5) return;
+            u64 key = (static_cast<u64>(i) << 20) | (static_cast<u64>(j) << 10) | static_cast<u64>(k);
+            if (!seen_tr.insert(key).second) return;
+            picks.push_back(TriplePick{prio, k - i, bld, bitlen64(uniq_t[static_cast<size_t>(k)]), i, j, k});
+        };
+
+        // Priority 0: Fast O(NT^2 log NT) pre-check for scaled-sum/diff Tk ≈ g*(Ti +- Tj) with 7 <= g <= 16
+        for (int i = 0; i < NT; ++i) {
+            const i64 Ti = uniq_t[static_cast<size_t>(i)];
+            const int bl_i = bitlen64(Ti);
+            for (int j = i + 1; j < NT; ++j) {
+                const i64 Tj = uniq_t[static_cast<size_t>(j)];
+                if (bitlen64(Tj) - bl_i > 5) break;
+                const i128 s_sum = static_cast<i128>(Ti) + static_cast<i128>(Tj);
+                const i128 s_dif = static_cast<i128>(Tj) - static_cast<i128>(Ti);
+                for (i64 g = 7; g <= 16; ++g) {
+                    i128 ests[2] = {s_sum * g, s_dif * g};
+                    for (int ei = 0; ei < 2; ++ei) {
+                        i128 est = ests[ei];
+                        if (est <= static_cast<i128>(Tj) || est > static_cast<i128>(vl) + static_cast<i128>(MAX_WTRI_R)) continue;
+                        i64 qk = (est > static_cast<i128>(vl)) ? vl : static_cast<i64>(est);
+                        auto it = std::lower_bound(uniq_t.begin() + (j + 1), uniq_t.end(), qk);
+                        int kcs[2] = {-1, -1};
+                        if (it != uniq_t.end()) kcs[0] = static_cast<int>(it - uniq_t.begin());
+                        if (it != uniq_t.begin() + (j + 1)) kcs[1] = static_cast<int>((it - 1) - uniq_t.begin());
+                        for (int ci = 0; ci < 2; ++ci) {
+                            int k = kcs[ci];
+                            if (k <= j || k >= NT) continue;
+                            i128 diff = static_cast<i128>(uniq_t[static_cast<size_t>(k)]) - est;
+                            u128 ad = (diff >= 0) ? static_cast<u128>(diff) : static_cast<u128>(-diff);
+                            if (ad <= MAX_WTRI_R) push_pick(0, i, j, k);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Priority 1: Consecutive triples (i, i+1, i+2) within 5 bits
+        for (int i = 0; i + 2 < NT; ++i) {
+            push_pick(1, i, i + 1, i + 2);
+        }
+        // Priority 2: Nearby triples (k - i <= 4) within 5 bits
+        for (int i = 0; i < NT; ++i) {
+            for (int j = i + 1; j < std::min(NT, i + 4); ++j) {
+                for (int k = j + 1; k < std::min(NT, i + 5); ++k) {
+                    push_pick(2, i, j, k);
+                }
+            }
+        }
+
+        std::sort(picks.begin(), picks.end(), [](const TriplePick& a, const TriplePick& b) {
+            if (a.prio != b.prio) return a.prio < b.prio;
+            if (a.span != b.span) return a.span < b.span;
+            if (a.bl_diff != b.bl_diff) return a.bl_diff < b.bl_diff;
+            if (a.bl_k != b.bl_k) return a.bl_k > b.bl_k;
+            if (a.i != b.i) return a.i < b.i;
+            if (a.j != b.j) return a.j < b.j;
+            return a.k < b.k;
+        });
+        if (picks.size() > 24) picks.resize(24);
+
+        std::vector<std::tuple<i64, i64, i64, i64>> lll_vecs;
+        lll_vecs.reserve(16);
+        for (const auto& tp : picks) {
+            lll_vecs.clear();
+            const i64 U = uniq_t[static_cast<size_t>(tp.i)];
+            const i64 V = uniq_t[static_cast<size_t>(tp.j)];
+            const i64 Tk = uniq_t[static_cast<size_t>(tp.k)];
+            run_3d_lll_on_triple(U, V, Tk, lll_vecs);
+            for (const auto& [ca_in, cb_in, cc_in, err_in] : lll_vecs) {
+                i64 ca = ca_in, cb = cb_in, cc = cc_in;
+                i128 err128 = static_cast<i128>(err_in);
+                // Orient so cc > 0: cc * Tk = (-ca)*U + (-cb)*V + err128
+                if (cc < 0) {
+                    ca = -ca; cb = -cb; cc = -cc; err128 = -err128;
+                }
+                i64 A = -ca;
+                i64 B = -cb;
+                i64 C = cc;
+                if (A > 0 && B > 0) {
+                    try_register_wtri(tp.i, tp.j, tp.k, A, B, C, 0, err128, true);
+                } else if (A < 0 && B > 0) {
+                    try_register_wtri(tp.i, tp.j, tp.k, -A, B, C, 1, err128, true);
+                } else if (A > 0 && B < 0) {
+                    try_register_wtri(tp.i, tp.j, tp.k, A, -B, C, 2, err128, true);
+                }
+            }
+        }
+    }
+
+    // Keep at most <= 4 cheapest incoming AE_WTRI edges per target Tk
+    for (int k = 0; k < NT; ++k) {
+        auto& vec = cands_per_t[static_cast<size_t>(k)];
+        if (vec.empty()) continue;
+        auto rank_key = [](const WtriCand& wc) -> double {
+            const auto& e = wc.edge;
+            i64 ar = std::abs(e.r);
+            double bonus = (ar == 0) ? 0.65 : ((ar <= 64) ? 0.35 : ((ar <= 256) ? 0.15 : 0.0));
+            return e.raw_cost - bonus - (e.wc == 1 ? 0.10 : 0.0);
+        };
+        std::sort(vec.begin(), vec.end(), [&](const WtriCand& a, const WtriCand& b) {
+            double ra = rank_key(a), rb = rank_key(b);
+            if (std::abs(ra - rb) > 1e-6) return ra < rb;
+            if (std::abs(a.edge.r) != std::abs(b.edge.r)) return std::abs(a.edge.r) < std::abs(b.edge.r);
+            if (a.edge.wc != b.edge.wc) return a.edge.wc < b.edge.wc;
+            if (a.edge.u != b.edge.u) return a.edge.u < b.edge.u;
+            return a.edge.u2 < b.edge.u2;
+        });
+        const size_t keep = std::min<size_t>(vec.size(), 4);
+        for (size_t i = 0; i < keep; ++i) {
+            if (vec[i].edge.wc > 1) ++ag.num_wtri_div;
+            if (vec[i].is_lll) ++ag.num_wtri_lll;
+            ++ag.num_wtri;
+            ag.edges.push_back(std::move(vec[i].edge));
+        }
+    }
+}
+
 static ArborGraph build_target_arbor_graph(
     const Puzzle& p, const BootstrapCatalog& boot,
-    DeepCongWorkspace& sv_ws, FactorCache& fcache, const ArborOpts& opts) {
+    DeepCongWorkspace& sv_ws, FactorCache& fcache, const ArborOpts& opts, int cur_len = 200) {
 
     ArborGraph ag;
     const i64 vl = p.value_limit;
@@ -8823,6 +9405,11 @@ static ArborGraph build_target_arbor_graph(
         }
     }
 
+    // Edge Type 7 (cpp_arbor v3 — Weighted 3-Target Hyperedges W-TRI, WTRI_DIV & Bounded 3D-LLL)
+    if (opts.enable_wtri && NT >= 3) {
+        extract_wtri_edges(p, uniq_t, l1_rat_node_ids, sv_set, boot, cur_len, ag);
+    }
+
     // Build adjacency lists & count atom reuse frequencies across candidate edges
     const size_t M = ag.nodes.size();
     ag.in_edges.assign(M, {});
@@ -8831,15 +9418,38 @@ static ArborGraph build_target_arbor_graph(
         const auto& e = ag.edges[static_cast<size_t>(ei)];
         ag.in_edges[static_cast<size_t>(e.to)].push_back(ei);
         ag.out_edges[static_cast<size_t>(e.u)].push_back(ei);
-        if ((e.kind == AE_TRI || e.kind == AE_DIFF) && e.u2 >= 0) ag.out_edges[static_cast<size_t>(e.u2)].push_back(ei);
+        if (is_two_parent_edge(e.kind) && e.u2 >= 0) ag.out_edges[static_cast<size_t>(e.u2)].push_back(ei);
 
-        if (e.q >= 2 && e.q <= (1LL << 24)) ++ag.atom_freq[e.q];
-        if (e.use_factored) {
-            if (e.k_shift != 0) ++ag.atom_freq[std::abs(e.k_shift)];
-            if (e.r_shift != 0) ++ag.atom_freq[std::abs(e.r_shift)];
-        } else if (e.r != 0) {
-            i64 ar = std::abs(e.r);
-            if (ar <= (1LL << 26)) ++ag.atom_freq[ar];
+        if (e.kind == AE_WTRI) {
+            if (e.wc >= 2) ++ag.atom_freq[e.wc];
+            if (e.wa >= 3) ++ag.atom_freq[e.wa];
+            if (e.wb >= 3) ++ag.atom_freq[e.wb];
+            i64 d_ab = std::abs(e.wb - e.wa);
+            if (d_ab >= 3) ++ag.atom_freq[d_ab];
+            if (e.r != 0) {
+                i64 ar = std::abs(e.r);
+                if (ar <= (1LL << 20)) ++ag.atom_freq[ar];
+            }
+        } else {
+            if (e.q >= 2 && e.q <= (1LL << 24)) ++ag.atom_freq[e.q];
+            if (e.use_factored) {
+                if (e.k_shift != 0) ++ag.atom_freq[std::abs(e.k_shift)];
+                if (e.r_shift != 0) ++ag.atom_freq[std::abs(e.r_shift)];
+            } else if (e.r != 0) {
+                i64 ar = std::abs(e.r);
+                if (ar <= (1LL << 26)) ++ag.atom_freq[ar];
+            }
+        }
+    }
+    for (size_t u = 0; u < M; ++u) {
+        auto& inc = ag.in_edges[u];
+        if (inc.size() > 1) {
+            std::sort(inc.begin(), inc.end(), [&](int a, int b) {
+                if (std::abs(ag.edges[static_cast<size_t>(a)].raw_cost - ag.edges[static_cast<size_t>(b)].raw_cost) > 1e-6) {
+                    return ag.edges[static_cast<size_t>(a)].raw_cost < ag.edges[static_cast<size_t>(b)].raw_cost;
+                }
+                return a < b;
+            });
         }
     }
     return ag;
@@ -8865,7 +9475,7 @@ static std::vector<ArborPlan> select_arbor_plans(
         return a < b;
     });
 
-    auto amortized_edge_cost = [&](int ei, double jitter, bool prefer_virt, bool prefer_cf_mh) -> double {
+    auto amortized_edge_cost = [&](int ei, double jitter, bool prefer_virt, bool prefer_cf_mh, bool prefer_wtri) -> double {
         const auto& e = ag.edges[static_cast<size_t>(ei)];
         auto disc = [&](i64 val) -> double {
             if (val <= 1 || sv_set.count(val)) return 0.0;
@@ -8879,6 +9489,53 @@ static std::vector<ArborPlan> select_arbor_plans(
             c = 1.0 + disc(std::abs(e.r));
         } else if (e.kind == AE_TRI) {
             c = 1.0 + (e.r == 0 ? 0.0 : (1.0 + disc(std::abs(e.r))));
+        } else if (e.kind == AE_WTRI) {
+            auto dmul = [&](i64 m) -> double {
+                if (m <= 1) return 0.0;
+                if (m == 2) return 1.0;
+                if (m == 3) return sv_set.count(3) ? 1.0 : std::min(2.0, 1.0 + disc(3));
+                if (m == 4) return sv_set.count(4) ? 1.0 : std::min(2.0, 1.0 + disc(4));
+                if (m == 8) return sv_set.count(8) ? 1.0 : std::min(3.0, 1.0 + disc(8));
+                return 1.0 + disc(m);
+            };
+            i64 ar = std::abs(e.r);
+            double rc = (ar == 0) ? 0.0 : (1.0 + disc(ar));
+            double dc = (e.wc <= 1) ? 0.0 : (1.0 + disc(e.wc));
+            double bc = 1e9;
+            i64 g = fast_gcd(e.wa, e.wb);
+            if (e.wtri_sign == 0) {
+                if ((e.wa == 2 && e.wb == 1) || (e.wa == 1 && e.wb == 2)) bc = 2.0;
+                if (g > 1) {
+                    i64 a2 = e.wa / g, b2 = e.wb / g;
+                    double ic = (a2 == 1 && b2 == 1) ? 1.0 : (1.0 + dmul(a2) + dmul(b2));
+                    bc = std::min(bc, ic + dmul(g));
+                    if (ar > 0 && (ar % g) == 0) rc = std::min(rc, 1.0 + disc(ar / g));
+                }
+                bc = std::min(bc, 1.0 + dmul(e.wa) + dmul(e.wb));
+                if (e.wa != e.wb) {
+                    bc = std::min(bc, 2.0 + dmul(std::min(e.wa, e.wb)) + dmul(std::abs(e.wa - e.wb)));
+                }
+            } else if (e.wtri_sign == 1) {
+                if (e.wb == 2 && e.wa == 1) bc = 2.0;
+                else if (e.wb > e.wa) bc = std::min(bc, 2.0 + dmul(e.wb - e.wa) + dmul(e.wa));
+                else if (e.wb < e.wa) bc = std::min(bc, 2.0 + dmul(e.wa) + dmul(e.wa - e.wb));
+                if (g > 1) {
+                    i64 a2 = e.wa / g, b2 = e.wb / g;
+                    double ic = (a2 == 1 && b2 == 1) ? 1.0 : (1.0 + dmul(b2) + dmul(a2));
+                    bc = std::min(bc, ic + dmul(g));
+                    if (ar > 0 && (ar % g) == 0) rc = std::min(rc, 1.0 + disc(ar / g));
+                }
+                if (static_cast<i128>(e.wb) * static_cast<i128>(ag.nodes[static_cast<size_t>(e.u2)].val) <= static_cast<i128>(p.value_limit)) {
+                    bc = std::min(bc, 1.0 + dmul(e.wb) + dmul(e.wa));
+                }
+            } else {
+                if (e.wa > e.wb) bc = std::min(bc, 2.0 + dmul(e.wa - e.wb) + dmul(e.wb));
+                if (static_cast<i128>(e.wa) * static_cast<i128>(ag.nodes[static_cast<size_t>(e.u)].val) <= static_cast<i128>(p.value_limit)) {
+                    bc = std::min(bc, 1.0 + dmul(e.wa) + dmul(e.wb));
+                }
+            }
+            if (bc > 1e8) bc = e.raw_cost;
+            c = bc + rc + dc;
         } else if (e.kind == AE_GCD) {
             c = 1.0 + ((e.q <= 2) ? 0.0 : disc(e.q));
         } else if (e.kind == AE_DIFF) {
@@ -8895,7 +9552,14 @@ static std::vector<ArborPlan> select_arbor_plans(
                 c = mul_op + cq + (e.r == 0 ? 0.0 : (1.0 + disc(std::abs(e.r))));
             }
         }
-        if (prefer_cf_mh) {
+        if (prefer_wtri && e.kind == AE_WTRI) {
+            i64 ar = std::abs(e.r);
+            double bonus = (ar == 0) ? 2.6 : ((ar <= 256) ? 2.0 : 1.2);
+            bool cheap_df = (e.wtri_sign == 1 && e.wb > e.wa && (e.wb - e.wa) <= 2) ||
+                            (e.wtri_sign == 0 && ((e.wa == 2 && e.wb == 1) || (e.wa == 1 && e.wb == 2)));
+            if (cheap_df) bonus += 0.6;
+            c = std::max(0.35, c - bonus);
+        } else if (prefer_cf_mh) {
             if (e.kind == AE_RAT) {
                 i64 ar = std::abs(e.r);
                 double bonus = (ar == 0) ? 2.2 : ((ar <= 64) ? 1.5 : 0.9);
@@ -8910,7 +9574,7 @@ static std::vector<ArborPlan> select_arbor_plans(
     };
 
     auto build_one_plan = [&](int plan_id, const std::string& name, bool tight_only,
-                              bool prefer_virt, bool prefer_cf_mh, bool use_jitter) -> ArborPlan {
+                              bool prefer_virt, bool prefer_cf_mh, bool prefer_wtri, bool use_jitter) -> ArborPlan {
         ArborPlan pl;
         pl.plan_id = plan_id;
         pl.name = name;
@@ -8926,7 +9590,7 @@ static std::vector<ArborPlan> select_arbor_plans(
             }
         }
 
-        // Baseline best non-virtual cost per target (ADD, MUL, TRI only)
+        // Baseline best non-virtual cost per target (ADD, MUL, TRI, target-parent W-TRI)
         std::vector<double> cur_cost(static_cast<size_t>(NT), 0.0);
         std::vector<int> cur_edge(static_cast<size_t>(NT), -1);
         for (int t = 0; t < NT; ++t) {
@@ -8935,8 +9599,9 @@ static std::vector<ArborPlan> select_arbor_plans(
             for (int ei : ag.in_edges[static_cast<size_t>(t)]) {
                 const auto& e = ag.edges[static_cast<size_t>(ei)];
                 if (e.kind == AE_RAT || e.kind == AE_GCD || e.kind == AE_DIFF) continue;
+                if (e.u >= NT || (is_two_parent_edge(e.kind) && e.u2 >= NT)) continue;
                 if (tight_only && !e.is_tight) continue;
-                double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], false, false);
+                double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], false, false, prefer_wtri);
                 if (ec < cur_cost[static_cast<size_t>(t)] - 1e-6) {
                     cur_cost[static_cast<size_t>(t)] = ec;
                     cur_edge[static_cast<size_t>(t)] = ei;
@@ -8957,8 +9622,8 @@ static std::vector<ArborPlan> select_arbor_plans(
                 const auto& e = ag.edges[static_cast<size_t>(ei)];
                 if (tight_only && !e.is_tight) continue;
                 if (e.u >= NT && !virt_used[static_cast<size_t>(e.u)]) continue;
-                if (e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
-                double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh);
+                if (is_two_parent_edge(e.kind) && e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
+                double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                 if (ec < out_c - 1e-6) { out_c = ec; best_ei = ei; }
             }
             return best_ei;
@@ -8969,7 +9634,9 @@ static std::vector<ArborPlan> select_arbor_plans(
 
         // Greedy activation of virtual nodes (L1 CF-RAT H, GCD hubs G, Diff-GCD hubs G_diff)
         // AND joint 2-layer Grandparent bundles (H_grand -> H_1, H_2 -> targets)!
-        for (int round = 0; round < 8; ++round) {
+        // For Plan_WTRI, keep pure target-to-target W-TRI + ADD/MUL/TRI edges intact (skip virtual overrides).
+        const int max_virt_rounds = prefer_wtri ? 0 : 8;
+        for (int round = 0; round < max_virt_rounds; ++round) {
             int best_v = -1;
             bool best_is_bundle = false;
             double best_gain = 0.0;
@@ -8986,8 +9653,16 @@ static std::vector<ArborPlan> select_arbor_plans(
                 for (int ei : ag.out_edges[static_cast<size_t>(v)]) {
                     const auto& e = ag.edges[static_cast<size_t>(ei)];
                     if (tight_only && !e.is_tight) continue;
-                    double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh);
+                    // For 2-parent edges, verify the OTHER parent is already active (target or active virtual)
+                    if (e.u != v && e.u >= NT && !virt_used[static_cast<size_t>(e.u)]) continue;
+                    if (is_two_parent_edge(e.kind) && e.u2 >= 0 && e.u2 != v &&
+                        e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
+                    double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                     if (e.to >= 0 && e.to < NT) {
+                        if (prefer_wtri && cur_edge[static_cast<size_t>(e.to)] >= 0 &&
+                            ag.edges[static_cast<size_t>(cur_edge[static_cast<size_t>(e.to)])].kind == AE_WTRI) {
+                            continue;
+                        }
                         if (ec < cur_cost[static_cast<size_t>(e.to)] - 1e-6) {
                             sav += (cur_cost[static_cast<size_t>(e.to)] - ec);
                             ++helped_t;
@@ -9027,8 +9702,11 @@ static std::vector<ArborPlan> select_arbor_plans(
                 for (int ei : ag.out_edges[static_cast<size_t>(g)]) {
                     const auto& e = ag.edges[static_cast<size_t>(ei)];
                     if (tight_only && !e.is_tight) continue;
+                    if (e.u != g && e.u >= NT && !virt_used[static_cast<size_t>(e.u)]) continue;
+                    if (is_two_parent_edge(e.kind) && e.u2 >= 0 && e.u2 != g &&
+                        e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
                     if (e.to >= 0 && e.to < NT) {
-                        double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh);
+                        double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                         if (ec < tmp_cost[static_cast<size_t>(e.to)] - 1e-6) {
                             sav += (tmp_cost[static_cast<size_t>(e.to)] - ec);
                             tmp_cost[static_cast<size_t>(e.to)] = ec;
@@ -9043,7 +9721,7 @@ static std::vector<ArborPlan> select_arbor_plans(
                     if (tight_only && !e.is_tight) continue;
                     if (e.to < NT || ag.nodes[static_cast<size_t>(e.to)].virt_kind != 1) continue;
                     int h = e.to;
-                    double ec_gh = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh);
+                    double ec_gh = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                     if (virt_used[static_cast<size_t>(h)]) {
                         if (ec_gh < virt_build_c[static_cast<size_t>(h)] - 1e-6) {
                             sav += (virt_build_c[static_cast<size_t>(h)] - ec_gh);
@@ -9059,7 +9737,10 @@ static std::vector<ArborPlan> select_arbor_plans(
                             const auto& he = ag.edges[static_cast<size_t>(hei)];
                             if (he.to < 0 || he.to >= NT) continue;
                             if (tight_only && !he.is_tight) continue;
-                            double hec = amortized_edge_cost(hei, ejit[static_cast<size_t>(hei)], prefer_virt, prefer_cf_mh);
+                            if (he.u != h && he.u >= NT && !virt_used[static_cast<size_t>(he.u)]) continue;
+                            if (is_two_parent_edge(he.kind) && he.u2 >= 0 && he.u2 != h &&
+                                he.u2 >= NT && !virt_used[static_cast<size_t>(he.u2)]) continue;
+                            double hec = amortized_edge_cost(hei, ejit[static_cast<size_t>(hei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                             if (hec < tmp_cost[static_cast<size_t>(he.to)] - 1e-6) {
                                 h_sav += (tmp_cost[static_cast<size_t>(he.to)] - hec);
                                 updates.push_back({he.to, hec});
@@ -9097,7 +9778,7 @@ static std::vector<ArborPlan> select_arbor_plans(
                 if (forced_in_ei >= 0) {
                     pl.chosen_in_edge[static_cast<size_t>(v)] = forced_in_ei;
                     virt_build_c[static_cast<size_t>(v)] =
-                        amortized_edge_cost(forced_in_ei, ejit[static_cast<size_t>(forced_in_ei)], prefer_virt, prefer_cf_mh);
+                        amortized_edge_cost(forced_in_ei, ejit[static_cast<size_t>(forced_in_ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                 } else {
                     double bc = 0.0;
                     int in_ei = best_active_in_edge(v, bc);
@@ -9108,8 +9789,14 @@ static std::vector<ArborPlan> select_arbor_plans(
                 for (int ei : ag.out_edges[static_cast<size_t>(v)]) {
                     const auto& e = ag.edges[static_cast<size_t>(ei)];
                     if (tight_only && !e.is_tight) continue;
-                    double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh);
+                    if (e.u >= NT && !virt_used[static_cast<size_t>(e.u)]) continue;
+                    if (is_two_parent_edge(e.kind) && e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
+                    double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                     if (e.to >= 0 && e.to < NT) {
+                        if (prefer_wtri && cur_edge[static_cast<size_t>(e.to)] >= 0 &&
+                            ag.edges[static_cast<size_t>(cur_edge[static_cast<size_t>(e.to)])].kind == AE_WTRI) {
+                            continue;
+                        }
                         if (ec < cur_cost[static_cast<size_t>(e.to)] - 1e-6) {
                             cur_cost[static_cast<size_t>(e.to)] = ec;
                             cur_edge[static_cast<size_t>(e.to)] = ei;
@@ -9142,8 +9829,8 @@ static std::vector<ArborPlan> select_arbor_plans(
                 const auto& e = ag.edges[static_cast<size_t>(ei)];
                 if (tight_only && !e.is_tight) continue;
                 if (e.u >= NT && !virt_used[static_cast<size_t>(e.u)]) continue;
-                if (e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
-                double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh);
+                if (is_two_parent_edge(e.kind) && e.u2 >= NT && !virt_used[static_cast<size_t>(e.u2)]) continue;
+                double ec = amortized_edge_cost(ei, ejit[static_cast<size_t>(ei)], prefer_virt, prefer_cf_mh, prefer_wtri);
                 if (ec < bc - 1e-6) { bc = ec; cur_in = ei; }
             }
             virt_build_c[static_cast<size_t>(u)] = bc;
@@ -9160,7 +9847,7 @@ static std::vector<ArborPlan> select_arbor_plans(
             }
         }
 
-        // Reverse-value-order reachability pass to drop unused virtuals (handles 2-layer H_grand & AE_DIFF!)
+        // Reverse-value-order reachability pass to drop unused virtuals (handles 2-layer H_grand, AE_DIFF & AE_WTRI!)
         std::vector<uint8_t> needed(static_cast<size_t>(M), 0);
         for (int t = 0; t < NT; ++t) needed[static_cast<size_t>(t)] = 1;
         for (int idx = M - 1; idx >= 0; --idx) {
@@ -9170,7 +9857,7 @@ static std::vector<ArborPlan> select_arbor_plans(
             if (ei < 0) continue;
             const auto& e = ag.edges[static_cast<size_t>(ei)];
             if (e.u >= 0) needed[static_cast<size_t>(e.u)] = 1;
-            if ((e.kind == AE_TRI || e.kind == AE_DIFF) && e.u2 >= 0) needed[static_cast<size_t>(e.u2)] = 1;
+            if (is_two_parent_edge(e.kind) && e.u2 >= 0) needed[static_cast<size_t>(e.u2)] = 1;
         }
 
         pl.num_active_virtuals = 0;
@@ -9198,11 +9885,14 @@ static std::vector<ArborPlan> select_arbor_plans(
         if (seen_sigs.insert(pl.signature).second) plans.push_back(std::move(pl));
     };
 
-    maybe_add(build_one_plan(0, "Plan_Full", false, false, false, false));
-    maybe_add(build_one_plan(1, "Plan_Tight", true, false, false, false));
-    maybe_add(build_one_plan(2, "Plan_CF_MultiHop", false, true, true, false));
-    maybe_add(build_one_plan(3, "Plan_RAT_GCD", false, true, false, false));
-    maybe_add(build_one_plan(4, "Plan_Seeded", false, false, false, true));
+    maybe_add(build_one_plan(0, "Plan_Full", false, false, false, false, false));
+    maybe_add(build_one_plan(1, "Plan_Tight", true, false, false, false, false));
+    if (ag.num_wtri > 0) {
+        maybe_add(build_one_plan(5, "Plan_WTRI", false, false, false, true, false));
+    }
+    maybe_add(build_one_plan(2, "Plan_CF_MultiHop", false, true, true, false, false));
+    maybe_add(build_one_plan(3, "Plan_RAT_GCD", false, true, false, false, false));
+    maybe_add(build_one_plan(4, "Plan_Seeded", false, false, false, false, true));
     return plans;
 }
 
@@ -9255,6 +9945,41 @@ static std::vector<AtomReq> harvest_arbor_edge_atoms(
         int ei = plan.chosen_in_edge[static_cast<size_t>(u)];
         if (ei < 0) continue;
         const auto& e = ag.edges[static_cast<size_t>(ei)];
+        if (e.kind == AE_WTRI) {
+            if (e.wc >= 2) add_atom(e.wc, true, 3, true);
+            i64 g = fast_gcd(e.wa, e.wb);
+            if (g >= 3) add_atom(g, true, 3, true);
+            if (e.wtri_sign == 1) {
+                if (e.wb > e.wa) {
+                    if (e.wa >= 3) add_atom(e.wa, true, 3, true);
+                    if (e.wb - e.wa >= 3) add_atom(e.wb - e.wa, true, 3, true);
+                    if (e.wb >= 3) add_atom(e.wb, true, 1, false);
+                } else {
+                    if (e.wa >= 3) add_atom(e.wa, true, 2, true);
+                    if (e.wb >= 3) add_atom(e.wb, true, 2, true);
+                    if (e.wa - e.wb >= 3) add_atom(e.wa - e.wb, true, 2, true);
+                }
+            } else if (e.wtri_sign == 0) {
+                if (e.wa / g >= 3) add_atom(e.wa / g, true, 2, true);
+                if (e.wb / g >= 3) add_atom(e.wb / g, true, 2, true);
+                if (e.wa >= 3) add_atom(e.wa, true, 2, true);
+                if (e.wb >= 3) add_atom(e.wb, true, 2, true);
+            } else {
+                if (e.wa - e.wb >= 3) add_atom(e.wa - e.wb, true, 2, true);
+                if (e.wb >= 3) add_atom(e.wb, true, 2, true);
+                if (e.wa >= 3) add_atom(e.wa, true, 1, false);
+            }
+            if (e.r != 0) {
+                i64 ar = std::abs(e.r);
+                if (ar <= (1LL << 20)) {
+                    add_atom(ar, false, (ar <= 256) ? 3 : 2, ar <= 4096);
+                }
+                if (g > 1 && (ar % g) == 0 && (ar / g) >= 1) {
+                    add_atom(ar / g, false, 2, true);
+                }
+            }
+            continue;
+        }
         const bool is_cf_or_diff = (e.kind == AE_RAT || e.kind == AE_DIFF);
         if (e.q >= 2) add_atom(e.q, true, is_cf_or_diff ? 2 : 1, is_cf_or_diff);
         if (e.use_factored) {
@@ -9547,9 +10272,483 @@ static std::vector<RepairStep> synth_edge_atom_fast(
     return best;
 }
 
+// Overflow-Safe Algebraic Materializer for AE_WTRI (cpp_arbor v3)
+// Evaluates ALL legal overflow-safe factorizations with __int128 checking 1 <= intermediate <= vl
+// at every single op, picking the minimum-op verified path!
+static std::vector<RepairStep> materialize_wtri_edge(
+    i64 T_val, const ArborGraph& ag, const ArborEdge& e,
+    const DeepCongWorkspace& ws, const R2SmallSnap* r2_snap, const R2FastSnap* r2_fast,
+    const BootstrapCatalog& boot, i64 vl, FactorCache& fcache, const ArborOpts& opts,
+    std::chrono::steady_clock::time_point deadline) {
+
+    if (ws.has_v(T_val)) return {};
+    if (e.u < 0 || e.u2 < 0) return {};
+    const i64 U = ag.nodes[static_cast<size_t>(e.u)].val;
+    const i64 V = ag.nodes[static_cast<size_t>(e.u2)].val;
+    if (!ws.has_v(U) || !ws.has_v(V) || !(U < V && V < T_val)) return {};
+
+    const i128 target_num128 = static_cast<i128>(e.wc) * static_cast<i128>(T_val);
+    if (target_num128 < 1 || target_num128 > static_cast<i128>(vl)) return {};
+    if (e.wc > 1 && ((target_num128 % e.wc) != 0 || (target_num128 / e.wc) != T_val)) return {};
+    const i64 target_num = static_cast<i64>(target_num128);
+
+    std::vector<RepairStep> best;
+    int best_c = INF_INT;
+
+    auto consider = [&](const std::vector<RepairStep>& raw) {
+        if (raw.empty()) return;
+        std::vector<RepairStep> cl;
+        int c = finalize_and_verify_chain(ws, T_val, vl, raw, cl);
+        if (c < best_c) { best_c = c; best = std::move(cl); }
+    };
+
+    // Synthesize exact positive multiplier m * x (checking 1 <= m*x <= vl), optionally using add-chain
+    auto append_mul_val = [&](i64 x, i64 m, bool prefer_add_chain, std::vector<RepairStep>& raw, i64& out) -> bool {
+        if (m < 1) return false;
+        if (m == 1) { out = x; return true; }
+        i128 p128 = static_cast<i128>(m) * static_cast<i128>(x);
+        if (p128 < 1 || p128 > static_cast<i128>(vl)) return false;
+        out = static_cast<i64>(p128);
+        if (ws.has_v(out)) return true;
+        uint32_t pk = 0;
+        if (ws.find_r1(out, pk)) {
+            emit_r1_step(ws, pk, out, raw);
+            return true;
+        }
+        if (m == 2) {
+            raw.push_back(RepairStep{out, x, x, OP_ADD});
+            return true;
+        }
+        if (prefer_add_chain && (m == 3 || m == 4 || m == 6 || m == 8 || m == 16)) {
+            i128 x2 = static_cast<i128>(x) * 2;
+            if (x2 >= 1 && x2 <= static_cast<i128>(vl)) {
+                i64 v2 = static_cast<i64>(x2);
+                if (m == 3) {
+                    raw.push_back(RepairStep{v2, x, x, OP_ADD});
+                    raw.push_back(RepairStep{out, v2, x, OP_ADD});
+                    return true;
+                }
+                if (m == 4) {
+                    raw.push_back(RepairStep{v2, x, x, OP_ADD});
+                    raw.push_back(RepairStep{out, v2, v2, OP_ADD});
+                    return true;
+                }
+                if (m == 6) {
+                    i64 v3 = static_cast<i64>(static_cast<i128>(x) * 3);
+                    raw.push_back(RepairStep{v2, x, x, OP_ADD});
+                    raw.push_back(RepairStep{v3, v2, x, OP_ADD});
+                    raw.push_back(RepairStep{out, v3, v3, OP_ADD});
+                    return true;
+                }
+                if (m == 8) {
+                    i64 v4 = static_cast<i64>(static_cast<i128>(x) * 4);
+                    raw.push_back(RepairStep{v2, x, x, OP_ADD});
+                    raw.push_back(RepairStep{v4, v2, v2, OP_ADD});
+                    raw.push_back(RepairStep{out, v4, v4, OP_ADD});
+                    return true;
+                }
+                if (m == 16) {
+                    i64 v4 = static_cast<i64>(static_cast<i128>(x) * 4);
+                    i64 v8 = static_cast<i64>(static_cast<i128>(x) * 8);
+                    raw.push_back(RepairStep{v2, x, x, OP_ADD});
+                    raw.push_back(RepairStep{v4, v2, v2, OP_ADD});
+                    raw.push_back(RepairStep{v8, v4, v4, OP_ADD});
+                    raw.push_back(RepairStep{out, v8, v8, OP_ADD});
+                    return true;
+                }
+            }
+        }
+        if (ws.has_v(m)) {
+            raw.push_back(RepairStep{out, x, m, OP_MUL});
+            return true;
+        }
+        auto ms = synth_edge_atom_fast(m, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+        if (ms.empty() && !ws.has_v(m)) return false;
+        raw.insert(raw.end(), ms.begin(), ms.end());
+        raw.push_back(RepairStep{out, x, m, OP_MUL});
+        return true;
+    };
+
+    // Append optional exact division target_num / wc -> T_val and consider(raw)
+    auto finish_num = [&](std::vector<RepairStep>& raw, i64 num_val) {
+        if (num_val != target_num) return;
+        if (e.wc == 1) {
+            consider(raw);
+            return;
+        }
+        if ((num_val % e.wc) != 0 || (num_val / e.wc) != T_val) return;
+        if (ws.has_v(e.wc)) {
+            raw.push_back(RepairStep{T_val, num_val, e.wc, OP_DIV});
+            consider(raw);
+            return;
+        }
+        auto cs = synth_edge_atom_fast(e.wc, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+        if (cs.empty() && !ws.has_v(e.wc)) return;
+        raw.insert(raw.end(), cs.begin(), cs.end());
+        raw.push_back(RepairStep{T_val, num_val, e.wc, OP_DIV});
+        consider(raw);
+    };
+
+    // Given base_val in raw (or ws) with base_val + r_val == target_num, apply r_val and finish_num
+    auto finish_from_base = [&](const std::vector<RepairStep>& base_raw, i64 base_val, i64 r_val) {
+        if (static_cast<i128>(base_val) + static_cast<i128>(r_val) != target_num128) return;
+        std::vector<RepairStep> raw = base_raw;
+        if (r_val == 0) {
+            finish_num(raw, base_val);
+            return;
+        }
+        i64 ar = std::abs(r_val);
+        if (!ws.has_v(ar)) {
+            auto rs = synth_edge_atom_fast(ar, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+            if (rs.empty() && !ws.has_v(ar)) return;
+            raw.insert(raw.end(), rs.begin(), rs.end());
+        }
+        raw.push_back(RepairStep{target_num, base_val, ar, (r_val > 0) ? OP_ADD : OP_SUB});
+        finish_num(raw, target_num);
+    };
+
+    // Helper: combine t1 + t2 + r_val == target_num (tries direct (t1+t2)+r AND early-shift (t1+r)+t2 & t1+(t2+r))
+    auto try_sum_with_r = [&](const std::vector<RepairStep>& prefix, i64 t1, i64 t2, i64 r_val) {
+        i128 s128 = static_cast<i128>(t1) + static_cast<i128>(t2);
+        if (s128 + static_cast<i128>(r_val) != target_num128) return;
+        if (s128 >= 1 && s128 <= static_cast<i128>(vl)) {
+            std::vector<RepairStep> raw = prefix;
+            i64 s = static_cast<i64>(s128);
+            raw.push_back(RepairStep{s, t1, t2, OP_ADD});
+            finish_from_base(raw, s, r_val);
+        }
+        if (r_val != 0) {
+            i64 ar = std::abs(r_val);
+            auto rs = ws.has_v(ar) ? std::vector<RepairStep>{}
+                                   : synth_edge_atom_fast(ar, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+            if (!rs.empty() || ws.has_v(ar)) {
+                i128 t1r = static_cast<i128>(t1) + static_cast<i128>(r_val);
+                if (t1r >= 1 && t1r <= static_cast<i128>(vl) && t1r + t2 == target_num128) {
+                    std::vector<RepairStep> raw = prefix;
+                    raw.insert(raw.end(), rs.begin(), rs.end());
+                    i64 v1r = static_cast<i64>(t1r);
+                    raw.push_back(RepairStep{v1r, t1, ar, (r_val > 0) ? OP_ADD : OP_SUB});
+                    raw.push_back(RepairStep{target_num, v1r, t2, OP_ADD});
+                    finish_num(raw, target_num);
+                }
+                i128 t2r = static_cast<i128>(t2) + static_cast<i128>(r_val);
+                if (t2r >= 1 && t2r <= static_cast<i128>(vl) && t1 + t2r == target_num128) {
+                    std::vector<RepairStep> raw = prefix;
+                    raw.insert(raw.end(), rs.begin(), rs.end());
+                    i64 v2r = static_cast<i64>(t2r);
+                    raw.push_back(RepairStep{v2r, t2, ar, (r_val > 0) ? OP_ADD : OP_SUB});
+                    raw.push_back(RepairStep{target_num, t1, v2r, OP_ADD});
+                    finish_num(raw, target_num);
+                }
+            }
+        }
+    };
+
+    // Helper: combine t1 - t2 + r_val == target_num (tries direct (t1-t2)+r AND early-shift (t1+r)-t2 & t1-(t2-r))
+    auto try_diff_with_r = [&](const std::vector<RepairStep>& prefix, i64 t1, i64 t2, i64 r_val) {
+        i128 d128 = static_cast<i128>(t1) - static_cast<i128>(t2);
+        if (d128 + static_cast<i128>(r_val) != target_num128) return;
+        if (d128 >= 1 && d128 <= static_cast<i128>(vl)) {
+            std::vector<RepairStep> raw = prefix;
+            i64 d = static_cast<i64>(d128);
+            raw.push_back(RepairStep{d, t1, t2, OP_SUB});
+            finish_from_base(raw, d, r_val);
+        }
+        if (r_val != 0) {
+            i64 ar = std::abs(r_val);
+            auto rs = ws.has_v(ar) ? std::vector<RepairStep>{}
+                                   : synth_edge_atom_fast(ar, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+            if (!rs.empty() || ws.has_v(ar)) {
+                i128 t1r = static_cast<i128>(t1) + static_cast<i128>(r_val);
+                if (t1r >= 1 && t1r <= static_cast<i128>(vl) && t1r > static_cast<i128>(t2) &&
+                    t1r - t2 == target_num128) {
+                    std::vector<RepairStep> raw = prefix;
+                    raw.insert(raw.end(), rs.begin(), rs.end());
+                    i64 v1r = static_cast<i64>(t1r);
+                    raw.push_back(RepairStep{v1r, t1, ar, (r_val > 0) ? OP_ADD : OP_SUB});
+                    raw.push_back(RepairStep{target_num, v1r, t2, OP_SUB});
+                    finish_num(raw, target_num);
+                }
+                i128 t2r = static_cast<i128>(t2) - static_cast<i128>(r_val);
+                if (t2r >= 1 && t2r <= static_cast<i128>(vl) && static_cast<i128>(t1) > t2r &&
+                    t1 - t2r == target_num128) {
+                    std::vector<RepairStep> raw = prefix;
+                    raw.insert(raw.end(), rs.begin(), rs.end());
+                    i64 v2r = static_cast<i64>(t2r);
+                    raw.push_back(RepairStep{v2r, t2, ar, (r_val < 0) ? OP_ADD : OP_SUB});
+                    raw.push_back(RepairStep{target_num, t1, v2r, OP_SUB});
+                    finish_num(raw, target_num);
+                }
+            }
+        }
+    };
+
+    const i64 g_ab = fast_gcd(e.wa, e.wb);
+
+    if (e.wtri_sign == 1) {
+        // Case A: a*V - b*U + r == target_num (where a = e.wb, b = e.wa, U < V)
+        const i64 a = e.wb, b = e.wa;
+        const i64 d_vu = V - U;  // 1 <= d_vu < V <= vl
+
+        // Path A1/A2: Difference-Factor Rewrite when a > b: (a - b)*V + b*(V - U)
+        // Special case a=2, b=1 gives V + (V - U) with ZERO multiplies and NEVER overflows vl!
+        // Special case a=6, b=5 gives V + 5*(V - U) with ONE multiply and NEVER overflows vl!
+        if (a > b) {
+            for (int ac = 0; ac < 2; ++ac) {
+                std::vector<RepairStep> pre = {RepairStep{d_vu, V, U, OP_SUB}};
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(V, a - b, ac == 1, pre, t1) &&
+                    append_mul_val(d_vu, b, ac == 1, pre, t2)) {
+                    try_sum_with_r(pre, t1, t2, e.r);
+                }
+            }
+        }
+
+        // Path A3: Difference-Factor Rewrite when a < b: b*(V - U) - (b - a)*V
+        if (a < b) {
+            for (int ac = 0; ac < 2; ++ac) {
+                std::vector<RepairStep> pre = {RepairStep{d_vu, V, U, OP_SUB}};
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(d_vu, b, ac == 1, pre, t1) &&
+                    append_mul_val(V, b - a, ac == 1, pre, t2)) {
+                    try_diff_with_r(pre, t1, t2, e.r);
+                }
+            }
+        }
+
+        // Path A4: Direct a*V - b*U (only when a*V <= vl and b*U <= vl)
+        if (static_cast<i128>(a) * V <= static_cast<i128>(vl) &&
+            static_cast<i128>(b) * U <= static_cast<i128>(vl)) {
+            for (int ac = 0; ac < 2; ++ac) {
+                std::vector<RepairStep> pre;
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(V, a, ac == 1, pre, t1) &&
+                    append_mul_val(U, b, ac == 1, pre, t2)) {
+                    try_diff_with_r(pre, t1, t2, e.r);
+                }
+            }
+        }
+
+        // Path A5: Common Factor g = gcd(a, b) > 1 (e.g. 8*(V - U) +- 48)
+        if (g_ab > 1) {
+            const i64 a2 = a / g_ab, b2 = b / g_ab;
+            i128 inner128 = static_cast<i128>(a2) * V - static_cast<i128>(b2) * U;
+            if (inner128 >= 1 && inner128 <= static_cast<i128>(vl)) {
+                i64 inner = static_cast<i64>(inner128);
+                std::vector<RepairStep> pre;
+                bool ok_in = false;
+                if (a2 == 1 && b2 == 1) {
+                    pre.push_back(RepairStep{inner, V, U, OP_SUB});
+                    ok_in = true;
+                } else if (a2 > b2) {
+                    pre.push_back(RepairStep{d_vu, V, U, OP_SUB});
+                    i64 t1 = 0, t2 = 0;
+                    if (append_mul_val(V, a2 - b2, false, pre, t1) &&
+                        append_mul_val(d_vu, b2, false, pre, t2)) {
+                        pre.push_back(RepairStep{inner, t1, t2, OP_ADD});
+                        ok_in = true;
+                    }
+                } else if (static_cast<i128>(a2) * V <= static_cast<i128>(vl) &&
+                           static_cast<i128>(b2) * U <= static_cast<i128>(vl)) {
+                    i64 t1 = 0, t2 = 0;
+                    if (append_mul_val(V, a2, false, pre, t1) &&
+                        append_mul_val(U, b2, false, pre, t2)) {
+                        pre.push_back(RepairStep{inner, t1, t2, OP_SUB});
+                        ok_in = true;
+                    }
+                }
+                if (ok_in) {
+                    for (int ac = 0; ac < 2; ++ac) {
+                        std::vector<RepairStep> raw = pre;
+                        i64 prod = 0;
+                        if (append_mul_val(inner, g_ab, ac == 1, raw, prod)) {
+                            finish_from_base(raw, prod, e.r);
+                        }
+                    }
+                    // Factored shift g * (inner + r/g) when r % g == 0
+                    if (e.r != 0 && (e.r % g_ab) == 0) {
+                        i64 k = e.r / g_ab;
+                        i128 ik128 = static_cast<i128>(inner) + static_cast<i128>(k);
+                        if (ik128 >= 1 && ik128 <= static_cast<i128>(vl)) {
+                            i64 ik = static_cast<i64>(ik128);
+                            i64 ak = std::abs(k);
+                            auto ks = ws.has_v(ak) ? std::vector<RepairStep>{}
+                                                   : synth_edge_atom_fast(ak, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+                            if (!ks.empty() || ws.has_v(ak)) {
+                                for (int ac = 0; ac < 2; ++ac) {
+                                    std::vector<RepairStep> raw = pre;
+                                    raw.insert(raw.end(), ks.begin(), ks.end());
+                                    raw.push_back(RepairStep{ik, inner, ak, (k > 0) ? OP_ADD : OP_SUB});
+                                    i64 prod = 0;
+                                    if (append_mul_val(ik, g_ab, ac == 1, raw, prod)) {
+                                        finish_num(raw, prod);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if (e.wtri_sign == 0) {
+        // Case B: a*U + b*V + r == target_num (where a = e.wa, b = e.wb, U < V)
+        const i64 a = e.wa, b = e.wb;
+        const i128 uv128 = static_cast<i128>(U) + static_cast<i128>(V);
+
+        // Path B1: Zero-mul small-sum rewrites
+        if (uv128 <= static_cast<i128>(vl)) {
+            const i64 uv = static_cast<i64>(uv128);
+            if (a == 2 && b == 1) {
+                try_sum_with_r({RepairStep{uv, U, V, OP_ADD}}, uv, U, e.r);
+            } else if (a == 1 && b == 2) {
+                try_sum_with_r({RepairStep{uv, U, V, OP_ADD}}, uv, V, e.r);
+            } else if (a == 3 && b == 1 && static_cast<i128>(2) * U <= static_cast<i128>(vl)) {
+                i64 u2 = static_cast<i64>(static_cast<i128>(2) * U);
+                try_sum_with_r({RepairStep{uv, U, V, OP_ADD}, RepairStep{u2, U, U, OP_ADD}}, uv, u2, e.r);
+            } else if (a == 1 && b == 3) {
+                if (static_cast<i128>(2) * V <= static_cast<i128>(vl)) {
+                    i64 v2 = static_cast<i64>(static_cast<i128>(2) * V);
+                    try_sum_with_r({RepairStep{uv, U, V, OP_ADD}, RepairStep{v2, V, V, OP_ADD}}, uv, v2, e.r);
+                }
+                if (uv128 + V <= static_cast<i128>(vl)) {
+                    i64 uv2 = static_cast<i64>(uv128 + V);
+                    try_sum_with_r({RepairStep{uv, U, V, OP_ADD}, RepairStep{uv2, uv, V, OP_ADD}}, uv2, V, e.r);
+                }
+            }
+            // Path B4: Equal-part rewrite min(a,b)*(U+V) + |a-b|*{U or V} (e.g. 2*U + 3*V = 2*(U+V) + V)
+            if (a != b) {
+                i64 mn = std::min(a, b);
+                i64 df = std::abs(a - b);
+                i64 extra_base = (a > b) ? U : V;
+                for (int ac = 0; ac < 2; ++ac) {
+                    std::vector<RepairStep> pre = {RepairStep{uv, U, V, OP_ADD}};
+                    i64 t1 = 0, t2 = 0;
+                    if (append_mul_val(uv, mn, ac == 1, pre, t1) &&
+                        append_mul_val(extra_base, df, ac == 1, pre, t2)) {
+                        try_sum_with_r(pre, t1, t2, e.r);
+                    }
+                }
+            }
+        }
+
+        // Path B2: Common Factor g = gcd(a, b) > 1 (e.g. 3D-LLL 8*(U + V) +- 48!)
+        if (g_ab > 1) {
+            const i64 a2 = a / g_ab, b2 = b / g_ab;
+            i128 inner128 = static_cast<i128>(a2) * U + static_cast<i128>(b2) * V;
+            if (inner128 >= 1 && inner128 <= static_cast<i128>(vl)) {
+                i64 inner = static_cast<i64>(inner128);
+                std::vector<RepairStep> pre;
+                bool ok_in = false;
+                if (a2 == 1 && b2 == 1) {
+                    pre.push_back(RepairStep{inner, U, V, OP_ADD});
+                    ok_in = true;
+                } else {
+                    i64 t1 = 0, t2 = 0;
+                    if (append_mul_val(U, a2, false, pre, t1) &&
+                        append_mul_val(V, b2, false, pre, t2)) {
+                        pre.push_back(RepairStep{inner, t1, t2, OP_ADD});
+                        ok_in = true;
+                    }
+                }
+                if (ok_in) {
+                    for (int ac = 0; ac < 2; ++ac) {
+                        std::vector<RepairStep> raw = pre;
+                        i64 prod = 0;
+                        if (append_mul_val(inner, g_ab, ac == 1, raw, prod)) {
+                            finish_from_base(raw, prod, e.r);
+                        }
+                    }
+                    // Factored shift g * (inner + r/g) when r % g == 0 (also overflow-safe when r < 0!)
+                    if (e.r != 0 && (e.r % g_ab) == 0) {
+                        i64 k = e.r / g_ab;
+                        i128 ik128 = static_cast<i128>(inner) + static_cast<i128>(k);
+                        if (ik128 >= 1 && ik128 <= static_cast<i128>(vl)) {
+                            i64 ik = static_cast<i64>(ik128);
+                            i64 ak = std::abs(k);
+                            auto ks = ws.has_v(ak) ? std::vector<RepairStep>{}
+                                                   : synth_edge_atom_fast(ak, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
+                            if (!ks.empty() || ws.has_v(ak)) {
+                                for (int ac = 0; ac < 2; ++ac) {
+                                    std::vector<RepairStep> raw = pre;
+                                    raw.insert(raw.end(), ks.begin(), ks.end());
+                                    raw.push_back(RepairStep{ik, inner, ak, (k > 0) ? OP_ADD : OP_SUB});
+                                    i64 prod = 0;
+                                    if (append_mul_val(ik, g_ab, ac == 1, raw, prod)) {
+                                        finish_num(raw, prod);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Path B3: Direct a*U + b*V + r
+        if (static_cast<i128>(a) * U <= static_cast<i128>(vl) &&
+            static_cast<i128>(b) * V <= static_cast<i128>(vl)) {
+            for (int ac = 0; ac < 2; ++ac) {
+                std::vector<RepairStep> pre;
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(U, a, ac == 1, pre, t1) &&
+                    append_mul_val(V, b, ac == 1, pre, t2)) {
+                    try_sum_with_r(pre, t1, t2, e.r);
+                }
+            }
+        }
+    } else {
+        // Case C: a*U - b*V + r == target_num (where a = e.wa > b = e.wb, U < V)
+        const i64 a = e.wa, b = e.wb;
+        const i64 d_vu = V - U;
+        if (a > b) {
+            for (int ac = 0; ac < 2; ++ac) {
+                std::vector<RepairStep> pre = {RepairStep{d_vu, V, U, OP_SUB}};
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(U, a - b, ac == 1, pre, t1) &&
+                    append_mul_val(d_vu, b, ac == 1, pre, t2)) {
+                    try_diff_with_r(pre, t1, t2, e.r);
+                }
+            }
+        }
+        if (static_cast<i128>(a) * U <= static_cast<i128>(vl) &&
+            static_cast<i128>(b) * V <= static_cast<i128>(vl)) {
+            for (int ac = 0; ac < 2; ++ac) {
+                std::vector<RepairStep> pre;
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(U, a, ac == 1, pre, t1) &&
+                    append_mul_val(V, b, ac == 1, pre, t2)) {
+                    try_diff_with_r(pre, t1, t2, e.r);
+                }
+            }
+        }
+        if (g_ab > 1) {
+            const i64 a2 = a / g_ab, b2 = b / g_ab;
+            i128 inner128 = static_cast<i128>(a2) * U - static_cast<i128>(b2) * V;
+            if (inner128 >= 1 && inner128 <= static_cast<i128>(vl)) {
+                i64 inner = static_cast<i64>(inner128);
+                std::vector<RepairStep> pre;
+                i64 t1 = 0, t2 = 0;
+                if (append_mul_val(U, a2, false, pre, t1) &&
+                    append_mul_val(V, b2, false, pre, t2)) {
+                    pre.push_back(RepairStep{inner, t1, t2, OP_SUB});
+                    for (int ac = 0; ac < 2; ++ac) {
+                        std::vector<RepairStep> raw = pre;
+                        i64 prod = 0;
+                        if (append_mul_val(inner, g_ab, ac == 1, raw, prod)) {
+                            finish_from_base(raw, prod, e.r);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    return best;
+}
+
 // Materialize a single ArborEdge into T_val given its parent(s) are already present in ws!
 // Looks up q and |r| in V_cur, R1(V_cur), R2SmallSnap, and R2FastSnap with strict __int128 bounds;
-// handles AE_ADD, AE_TRI, AE_DIFF (T_i + k*G_diff), and AE_MUL/AE_RAT/AE_GCD (direct, factored-shift, 2-factor).
+// handles AE_ADD, AE_TRI, AE_WTRI, AE_DIFF (T_i + k*G_diff), and AE_MUL/AE_RAT/AE_GCD (direct, factored-shift, 2-factor).
 static std::vector<RepairStep> materialize_arbor_edge(
     i64 T_val, const ArborGraph& ag, const ArborEdge& e,
     const DeepCongWorkspace& ws, const R2SmallSnap* r2_snap, const R2FastSnap* r2_fast,
@@ -9559,8 +10758,11 @@ static std::vector<RepairStep> materialize_arbor_edge(
     if (ws.has_v(T_val)) return {};
     const i64 u_val = ag.nodes[static_cast<size_t>(e.u)].val;
     if (!ws.has_v(u_val)) return {};
-    if (e.kind == AE_TRI || e.kind == AE_DIFF) {
+    if (is_two_parent_edge(e.kind)) {
         if (e.u2 < 0 || !ws.has_v(ag.nodes[static_cast<size_t>(e.u2)].val)) return {};
+    }
+    if (e.kind == AE_WTRI) {
+        return materialize_wtri_edge(T_val, ag, e, ws, r2_snap, r2_fast, boot, vl, fcache, opts, deadline);
     }
 
     std::vector<RepairStep> best;
@@ -9849,7 +11051,8 @@ static std::vector<DagNode> execute_arbor_cascade(
     ThreadContext& ctx,
     const ArborOpts& opts,
     int abort_ops_cap,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline,
+    bool compress_virt_root = false) {
 
     const int n_sv = static_cast<int>(p.starting_values.size());
     const int M = static_cast<int>(ag.nodes.size());
@@ -9882,7 +11085,7 @@ static std::vector<DagNode> execute_arbor_cascade(
             ++outdeg[static_cast<size_t>(e.u)];
             children[static_cast<size_t>(e.u)].push_back(v);
         }
-        if ((e.kind == AE_TRI || e.kind == AE_DIFF) && e.u2 >= 0 && want[static_cast<size_t>(e.u2)]) {
+        if (is_two_parent_edge(e.kind) && e.u2 >= 0 && want[static_cast<size_t>(e.u2)]) {
             ++indeg[static_cast<size_t>(v)];
             ++outdeg[static_cast<size_t>(e.u2)];
             children[static_cast<size_t>(e.u2)].push_back(v);
@@ -9895,9 +11098,12 @@ static std::vector<DagNode> execute_arbor_cascade(
 
     static std::atomic<u64> g_arbor_snap_ver{70000000ULL};
     const R2SmallSnap* snap_ptr = nullptr;
-    if (static_cast<int>(d_cur.size()) >= n_sv + 12 && opts.enable_r2_small && opts.r2_small_cap > 0) {
+    if (opts.enable_r2_small && opts.r2_small_cap > 0) {
         const u64 sv = g_arbor_snap_ver.fetch_add(1ULL, std::memory_order_relaxed);
-        build_r2_small_snap_from_ws(ctx.ws_main, vl, sv, std::min(opts.r2_small_cap, 420000), ctx.r2_snap);
+        const int init_r2_cap = (static_cast<int>(d_cur.size()) >= n_sv + 12)
+                                    ? std::min(opts.r2_small_cap, 240000)
+                                    : std::min(opts.r2_small_cap, 100000);
+        build_r2_small_snap_from_ws(ctx.ws_main, vl, sv, init_r2_cap, ctx.r2_snap);
         if (ctx.r2_snap.valid) snap_ptr = &ctx.r2_snap;
     }
 
@@ -9924,9 +11130,7 @@ static std::vector<DagNode> execute_arbor_cascade(
     };
 
     int processed = 0;
-    const int snap_pt1 = std::max(2, total_want / 4);
-    const int snap_pt2 = std::max(snap_pt1 + 2, total_want / 2);
-    const int snap_pt3 = std::max(snap_pt2 + 2, (total_want * 3) / 4);
+    const int snap_pt1 = std::max(3, total_want / 2);
 
     while (!ready.empty()) {
         if (std::chrono::steady_clock::now() >= deadline) return {};
@@ -9941,11 +11145,11 @@ static std::vector<DagNode> execute_arbor_cascade(
         built[static_cast<size_t>(u)] = 1;
         ++processed;
 
-        if ((processed == snap_pt1 || processed == snap_pt2 || processed == snap_pt3) &&
+        if (processed == snap_pt1 &&
             opts.enable_r2_small && opts.r2_small_cap > 0 &&
             std::chrono::steady_clock::now() < deadline) {
             const u64 sv = g_arbor_snap_ver.fetch_add(1ULL, std::memory_order_relaxed);
-            build_r2_small_snap_from_ws(ctx.ws_main, vl, sv, std::min(opts.r2_small_cap, 360000), ctx.r2_snap);
+            build_r2_small_snap_from_ws(ctx.ws_main, vl, sv, std::min(opts.r2_small_cap, 220000), ctx.r2_snap);
             if (ctx.r2_snap.valid) snap_ptr = &ctx.r2_snap;
         }
 
@@ -10012,10 +11216,10 @@ static std::vector<DagNode> execute_arbor_cascade(
             if (best_c > 2) {
                 int tried_alt = 0;
                 for (int ei : ag.in_edges[static_cast<size_t>(u)]) {
-                    if (ei == chosen_ei || tried_alt >= 4) continue;
+                    if (ei == chosen_ei || tried_alt >= 6) continue;
                     const auto& e = ag.edges[static_cast<size_t>(ei)];
                     if (!ctx.ws_main.has_v(ag.nodes[static_cast<size_t>(e.u)].val)) continue;
-                    if ((e.kind == AE_TRI || e.kind == AE_DIFF) &&
+                    if (is_two_parent_edge(e.kind) &&
                         (e.u2 < 0 || !ctx.ws_main.has_v(ag.nodes[static_cast<size_t>(e.u2)].val))) continue;
                     ++tried_alt;
                     auto est = materialize_arbor_edge(val, ag, e, ctx.ws_main, snap_ptr, &ctx.r2_fast,
@@ -10054,7 +11258,23 @@ static std::vector<DagNode> execute_arbor_cascade(
             }
 
             // 3. Fast combined search + search_hybrid_full (R1-Div + R2-Shift + deep_cong_v2)
-            if (best_c > 2 && std::chrono::steady_clock::now() < node_dl) {
+            // If materialize_arbor_edge already achieved <= 3 ops, check fast R1/2-op directly first
+            // before spending search time so dense 30-target Mode 1 cascades never time out!
+            if (best_c > 1 && best_c <= 3) {
+                uint32_t pk1 = 0;
+                if (ctx.ws_main.find_r1(val, pk1)) {
+                    std::vector<RepairStep> tmp; emit_r1_step(ctx.ws_main, pk1, val, tmp);
+                    consider(tmp);
+                }
+                if (best_c > 2) {
+                    TwoOpHit h2 = check_2op_on_ws(val, ctx.ws_main, vl);
+                    if (h2.found) {
+                        std::vector<RepairStep> tmp; emit_2op_steps(ctx.ws_main, val, h2, tmp);
+                        consider(tmp);
+                    }
+                }
+            }
+            if ((best_c > 3 || (is_hub_or_root && best_c > 2)) && std::chrono::steady_clock::now() < node_dl) {
                 int fbgt = std::min(best_c - 1, is_hub_or_root ? 14 : 12);
                 auto fsteps = derive_target_fast_combined(
                     val, smooth_set.count(val) != 0, ctx.ws_main, &ctx.r2_fast, boot, vl,
@@ -10083,6 +11303,71 @@ static std::vector<DagNode> execute_arbor_cascade(
             if (!append_repair_to_dag(d_cur, best_steps, vl)) return {};
             for (const auto& s : best_steps) {
                 ctx.ws_main.add_value_incremental(s.val, 2, 0);
+            }
+            // Immediately compress a freshly built peeled virtual root H / H_grand via DomCone
+            // (with fresh R2SmallSnap on v_safe) BEFORE downstream targets lock its intermediates!
+            if (compress_virt_root && (nd.virt_kind == 1 || nd.virt_kind == 3) && best_steps.size() >= 8 &&
+                opts.enable_dom_collapse && std::chrono::steady_clock::now() < deadline) {
+                Puzzle p_h = p;
+                p_h.targets.clear();
+                p_h.targets.push_back(val);
+                for (int ti = 0; ti < ag.NT; ++ti) {
+                    i64 tv = ag.nodes[static_cast<size_t>(ti)].val;
+                    if (ctx.ws_main.has_v(tv)) p_h.targets.push_back(tv);
+                }
+                DagInfo hinfo = analyze_dag(p_h, d_cur);
+                std::vector<int> h_cands;
+                for (int hu = n_sv; hu < hinfo.N; ++hu) {
+                    if (static_cast<i64>(d_cur[static_cast<size_t>(hu)].val) == val) continue;
+                    PostDomCone hc = compute_post_dom_cone(d_cur, hinfo, hu);
+                    if (hc.dom_gain >= 4) h_cands.push_back(hu);
+                }
+                std::sort(h_cands.begin(), h_cands.end(), [&](int a, int b) {
+                    int ga = compute_post_dom_cone(d_cur, hinfo, a).dom_gain;
+                    int gb = compute_post_dom_cone(d_cur, hinfo, b).dom_gain;
+                    if (ga != gb) return ga < gb;
+                    return a < b;
+                });
+                bool h_improved = false;
+                for (size_t hi = 0; hi < std::min<size_t>(h_cands.size(), 10) &&
+                                    std::chrono::steady_clock::now() < deadline; ++hi) {
+                    int hu = h_cands[hi];
+                    if (hu >= static_cast<int>(d_cur.size())) continue;
+                    PostDomCone cone = compute_post_dom_cone(d_cur, hinfo, hu);
+                    if (cone.dom_gain < 4) continue;
+                    int hbgt = std::min(cone.dom_gain - 1, 9);
+                    if (hbgt < 1) continue;
+                    ctx.ws_sub.build_from_dag(p_h, d_cur, &cone.v_safe_ids);
+                    const R2SmallSnap* h_snap = snap_ptr;
+                    if (opts.enable_r2_small && opts.r2_small_cap > 0) {
+                        const u64 hsv = g_arbor_snap_ver.fetch_add(1ULL, std::memory_order_relaxed);
+                        build_r2_small_snap_from_ws(ctx.ws_sub, vl, hsv, std::min(opts.r2_small_cap, 120000), ctx.r2_snap);
+                        if (ctx.r2_snap.valid) h_snap = &ctx.r2_snap;
+                    }
+                    auto hdl = std::min(deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(30));
+                    auto rr = search_hybrid_full(static_cast<i64>(d_cur[static_cast<size_t>(hu)].val),
+                                                 ctx.ws_sub, h_snap, vl, hbgt, ctx.fcache, opts, hdl, true);
+                    if (rr.found && rr.cost < cone.dom_gain) {
+                        auto cand = splice_single_dom_collapse(p_h, d_cur, cone, rr.steps);
+                        if (!cand.empty()) {
+                            auto pr = prune_and_dedup_dag(p_h, cand);
+                            if (!pr.empty() && pr.size() < d_cur.size()) {
+                                d_cur = std::move(pr);
+                                hinfo = analyze_dag(p_h, d_cur);
+                                h_improved = true;
+                            }
+                        }
+                    }
+                }
+                if (h_improved) {
+                    ctx.ws_main.build_from_dag(p, d_cur);
+                    ctx.r2_fast.reset(vl, static_cast<size_t>(opts.r2_fast_cap));
+                    if (opts.enable_r2_small && opts.r2_small_cap > 0) {
+                        const u64 hsv = g_arbor_snap_ver.fetch_add(1ULL, std::memory_order_relaxed);
+                        build_r2_small_snap_from_ws(ctx.ws_main, vl, hsv, std::min(opts.r2_small_cap, 240000), ctx.r2_snap);
+                        if (ctx.r2_snap.valid) snap_ptr = &ctx.r2_snap;
+                    }
+                }
             }
             sync_r2_fast_incremental(ctx.ws_main, ctx.r2_fast);
         }
@@ -10116,7 +11401,7 @@ static std::vector<std::vector<int>> extract_arbor_components(
         const auto& e = ag.edges[static_cast<size_t>(ei)];
         adj[static_cast<size_t>(v)].push_back(e.u);
         adj[static_cast<size_t>(e.u)].push_back(v);
-        if ((e.kind == AE_TRI || e.kind == AE_DIFF) && e.u2 >= 0) {
+        if (is_two_parent_edge(e.kind) && e.u2 >= 0) {
             adj[static_cast<size_t>(v)].push_back(e.u2);
             adj[static_cast<size_t>(e.u2)].push_back(v);
         }
@@ -10238,7 +11523,112 @@ static std::vector<int> extract_top_ancestor_mask(const ArborGraph& ag, const Ar
     return best_mask;
 }
 
+// Upgrade 3 (cpp_arbor v3): extract Mask_WTRI_Cluster — connected component of AE_WTRI edges + their parents
+// (3..14 targets) so heavy 60-bit mixed puzzles collapse their W-TRI sub-cluster without disturbing independent targets!
+static std::vector<int> extract_wtri_cluster_mask(const ArborGraph& ag, const ArborPlan& plan) {
+    const int NT = ag.NT;
+    const int M = static_cast<int>(ag.nodes.size());
+    std::vector<std::vector<int>> adj(static_cast<size_t>(M));
+    std::vector<int> wtri_targets;
+    for (int v = 0; v < M; ++v) {
+        if (!plan.active_node[static_cast<size_t>(v)]) continue;
+        int ei = plan.chosen_in_edge[static_cast<size_t>(v)];
+        if (ei < 0) continue;
+        const auto& e = ag.edges[static_cast<size_t>(ei)];
+        if (e.kind != AE_WTRI) continue;
+        if (v < NT) wtri_targets.push_back(v);
+        if (e.u >= 0 && plan.active_node[static_cast<size_t>(e.u)]) {
+            adj[static_cast<size_t>(v)].push_back(e.u);
+            adj[static_cast<size_t>(e.u)].push_back(v);
+        }
+        if (e.u2 >= 0 && plan.active_node[static_cast<size_t>(e.u2)]) {
+            adj[static_cast<size_t>(v)].push_back(e.u2);
+            adj[static_cast<size_t>(e.u2)].push_back(v);
+        }
+    }
+    if (wtri_targets.empty()) return {};
+
+    // Connected components induced by AE_WTRI edges + their parents
+    std::vector<uint8_t> vis(static_cast<size_t>(M), 0);
+    std::vector<int> best_comp;
+    double best_sc = -1e18;
+    for (int seed_v : wtri_targets) {
+        if (vis[static_cast<size_t>(seed_v)]) continue;
+        std::vector<int> q = {seed_v}, comp;
+        vis[static_cast<size_t>(seed_v)] = 1;
+        for (size_t hd = 0; hd < q.size(); ++hd) {
+            int cur = q[hd];
+            comp.push_back(cur);
+            for (int nb : adj[static_cast<size_t>(cur)]) {
+                if (!vis[static_cast<size_t>(nb)]) {
+                    vis[static_cast<size_t>(nb)] = 1;
+                    q.push_back(nb);
+                }
+            }
+        }
+        int nt_in = 0, n_wtri = 0;
+        for (int u : comp) {
+            if (u < NT) ++nt_in;
+            int ei = plan.chosen_in_edge[static_cast<size_t>(u)];
+            if (ei >= 0 && ag.edges[static_cast<size_t>(ei)].kind == AE_WTRI) ++n_wtri;
+        }
+        if (nt_in < 3) continue;
+
+        // If component > 14 targets, greedily extract a closed 3..14-target W-TRI sub-cluster
+        if (nt_in > 14) {
+            std::vector<int> w_nodes;
+            for (int u : comp) {
+                int ei = plan.chosen_in_edge[static_cast<size_t>(u)];
+                if (ei >= 0 && ag.edges[static_cast<size_t>(ei)].kind == AE_WTRI) w_nodes.push_back(u);
+            }
+            std::sort(w_nodes.begin(), w_nodes.end(), [&](int a, int b) {
+                const auto& ea = ag.edges[static_cast<size_t>(plan.chosen_in_edge[static_cast<size_t>(a)])];
+                const auto& eb = ag.edges[static_cast<size_t>(plan.chosen_in_edge[static_cast<size_t>(b)])];
+                if (std::abs(ea.raw_cost - eb.raw_cost) > 1e-6) return ea.raw_cost < eb.raw_cost;
+                return a < b;
+            });
+            std::vector<uint8_t> in_sub(static_cast<size_t>(M), 0);
+            std::vector<int> sub;
+            int sub_t = 0;
+            for (int wn : w_nodes) {
+                const auto& e = ag.edges[static_cast<size_t>(plan.chosen_in_edge[static_cast<size_t>(wn)])];
+                int add_t = 0;
+                if (wn < NT && !in_sub[static_cast<size_t>(wn)]) ++add_t;
+                if (e.u >= 0 && e.u < NT && !in_sub[static_cast<size_t>(e.u)]) ++add_t;
+                if (e.u2 >= 0 && e.u2 < NT && !in_sub[static_cast<size_t>(e.u2)]) ++add_t;
+                if (sub_t + add_t > 14) continue;
+                auto add_nd = [&](int x) {
+                    if (x >= 0 && !in_sub[static_cast<size_t>(x)]) {
+                        in_sub[static_cast<size_t>(x)] = 1;
+                        sub.push_back(x);
+                        if (x < NT) ++sub_t;
+                    }
+                };
+                add_nd(wn);
+                add_nd(e.u);
+                add_nd(e.u2);
+            }
+            comp = std::move(sub);
+            nt_in = sub_t;
+            n_wtri = 0;
+            for (int u : comp) {
+                int ei = plan.chosen_in_edge[static_cast<size_t>(u)];
+                if (ei >= 0 && ag.edges[static_cast<size_t>(ei)].kind == AE_WTRI) ++n_wtri;
+            }
+        }
+        if (nt_in < 3 || nt_in >= NT) continue;
+        double sc = static_cast<double>(n_wtri) * 18.0 + static_cast<double>(nt_in) * 4.0;
+        if (sc > best_sc) {
+            best_sc = sc;
+            best_comp = std::move(comp);
+        }
+    }
+    return best_comp;
+}
+
 // Mode 2A: Surgical Arborescence-Cluster Injection on Incumbent D_inc
+// When `drop_only_wtri_children == true`, drops ONLY targets whose chosen plan edge is AE_WTRI
+// (leaving their already-polished parent targets intact in D_base for surgical 2-4 op replacement!).
 static std::vector<DagNode> run_mode2_arbor_inject(
     const Puzzle& p,
     const std::vector<DagNode>& inc_dag,
@@ -10251,24 +11641,40 @@ static std::vector<DagNode> run_mode2_arbor_inject(
     ThreadContext& ctx,
     const ArborOpts& opts,
     int abort_ops_cap,
-    std::chrono::steady_clock::time_point deadline) {
+    std::chrono::steady_clock::time_point deadline,
+    bool drop_only_wtri_children = false) {
 
     const int n_sv = static_cast<int>(p.starting_values.size());
     const int M = static_cast<int>(ag.nodes.size());
     const i64 vl = p.value_limit;
 
     std::vector<uint8_t> node_mask(static_cast<size_t>(M), 0);
-    std::unordered_set<i64> cluster_target_vals;
+    std::unordered_set<i64> drop_target_vals;
+    int cluster_t_cnt = 0;
     for (int u : cluster_nodes) {
-        node_mask[static_cast<size_t>(u)] = 1;
-        if (u < ag.NT) cluster_target_vals.insert(ag.nodes[static_cast<size_t>(u)].val);
+        if (u < ag.NT) ++cluster_t_cnt;
+        if (drop_only_wtri_children) {
+            int ei = plan.chosen_in_edge[static_cast<size_t>(u)];
+            if (u < ag.NT && ei >= 0 && ag.edges[static_cast<size_t>(ei)].kind == AE_WTRI) {
+                node_mask[static_cast<size_t>(u)] = 1;
+                drop_target_vals.insert(ag.nodes[static_cast<size_t>(u)].val);
+            }
+        } else {
+            node_mask[static_cast<size_t>(u)] = 1;
+            if (u < ag.NT) drop_target_vals.insert(ag.nodes[static_cast<size_t>(u)].val);
+        }
     }
-    if (cluster_target_vals.size() < 2) return {};
+    if (drop_only_wtri_children) {
+        if (drop_target_vals.empty()) return {};
+    } else {
+        if (drop_target_vals.size() < 2) return {};
+    }
+    (void)cluster_t_cnt;
 
-    // Identify incumbent DAG nodes for targets in C_arbor and surgically drop ONLY their exclusive cones!
+    // Identify incumbent DAG nodes for dropped targets and surgically drop ONLY their exclusive cones!
     std::vector<int> drop_nodes;
     for (int k = 0; k < inc_info.NT; ++k) {
-        if (cluster_target_vals.count(inc_info.targets[static_cast<size_t>(k)]) &&
+        if (drop_target_vals.count(inc_info.targets[static_cast<size_t>(k)]) &&
             inc_info.tnode[static_cast<size_t>(k)] >= n_sv) {
             drop_nodes.push_back(inc_info.tnode[static_cast<size_t>(k)]);
         }
@@ -10279,6 +11685,14 @@ static std::vector<DagNode> run_mode2_arbor_inject(
     std::vector<i64> missing_vals;
     drop_nodes_and_prune(inc_dag, inc_info, drop_nodes, d_base, missing_vals);
     if (missing_vals.empty()) return {};
+
+    // Ensure any downstream target dropped by drop_nodes_and_prune is also included in node_mask
+    for (i64 mv : missing_vals) {
+        auto it = ag.val_to_node.find(mv);
+        if (it != ag.val_to_node.end() && it->second >= 0 && it->second < M) {
+            node_mask[static_cast<size_t>(it->second)] = 1;
+        }
+    }
 
     // Inject missing cheap recurring {q, |r|} & G_diff atoms for C_arbor into D_base (capped at <= 20 ops)
     auto atoms = harvest_arbor_edge_atoms(p, ag, plan, &node_mask, ctx.fcache);
@@ -10626,7 +12040,7 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
     const BootstrapCatalog boot = bootstrap_small_constants(p);
     const TargetStructure ts = analyze_target_structure(p, boot, ctx.ws_sub, ctx.fcache);
     const DagInfo inc_info = analyze_dag(p, D_inc);
-    const ArborGraph ag = build_target_arbor_graph(p, boot, ctx.ws_sub, ctx.fcache, opts);
+    const ArborGraph ag = build_target_arbor_graph(p, boot, ctx.ws_sub, ctx.fcache, opts, best_len);
     const auto plans = select_arbor_plans(p, ag, boot, rng);
 
     DiverseBasinPool mode1_pool;
@@ -10634,27 +12048,39 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
 
     if (!plans.empty()) {
         const auto m1_dl = start_tp + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                          std::chrono::duration<double>(tpp * 0.32));
+                                          std::chrono::duration<double>(tpp * 0.36));
         const auto m2_dl = start_tp + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                          std::chrono::duration<double>(tpp * 0.66));
+                                          std::chrono::duration<double>(tpp * 0.68));
 
         // --------------------------------------------------------------------
-        // Mode 1: Full Arborescence Basin Synthesis (up to 4 diverse plans)
+        // Mode 1: Full Arborescence Basin Synthesis (up to 4 highest-priority diverse plans)
         // --------------------------------------------------------------------
         if (opts.enable_mode1 && std::chrono::steady_clock::now() < m1_dl) {
-            const size_t n_plans = plans.size();
-            for (size_t pi = 0; pi < n_plans && std::chrono::steady_clock::now() < m1_dl; ++pi) {
+            // Prioritize up to 4 plans (Plan_Full, Plan_WTRI if present, Plan_CF_MultiHop, Plan_Tight, then rest)
+            // so 30-target cascades always have ample budget and never time out!
+            std::vector<size_t> m1_order;
+            const char* pref_names[6] = {"Plan_Full", "Plan_WTRI", "Plan_CF_MultiHop", "Plan_Tight", "Plan_RAT_GCD", "Plan_Seeded"};
+            for (const char* pn : pref_names) {
+                for (size_t pi = 0; pi < plans.size(); ++pi) {
+                    if (plans[pi].name == pn) m1_order.push_back(pi);
+                }
+            }
+            const size_t max_m1_plans = (tpp >= 10.0) ? std::min<size_t>(m1_order.size(), 5) : std::min<size_t>(m1_order.size(), 4);
+            m1_order.resize(max_m1_plans);
+
+            for (size_t oi = 0; oi < m1_order.size() && std::chrono::steady_clock::now() < m1_dl; ++oi) {
+                const size_t pi = m1_order[oi];
                 const auto now_p = std::chrono::steady_clock::now();
                 const double rem_m1 = std::max(0.0, std::chrono::duration<double>(m1_dl - now_p).count());
-                const auto plan_dl = (pi + 1 == n_plans)
+                const auto plan_dl = (oi + 1 == m1_order.size())
                                          ? m1_dl
                                          : std::min(m1_dl, now_p + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                                       std::chrono::duration<double>(rem_m1 / static_cast<double>(n_plans - pi))));
+                                                                       std::chrono::duration<double>(rem_m1 / static_cast<double>(m1_order.size() - oi))));
                 const double p_rem = std::max(0.0, std::chrono::duration<double>(plan_dl - now_p).count());
                 const auto skel_dl = now_p + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                 std::chrono::duration<double>(p_rem * 0.16));
+                                                 std::chrono::duration<double>(p_rem * 0.14));
                 const auto casc_dl = now_p + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                                                 std::chrono::duration<double>(p_rem * 0.72));
+                                                 std::chrono::duration<double>(p_rem * 0.78));
 
                 auto b_arbor = build_arbor_residual_skeleton(
                     p, ag, plans[pi], nullptr, boot, ctx.ws_sub, ctx.fcache, best_len, opts, skel_dl);
@@ -10670,26 +12096,103 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
                 }
                 try_commit_global(d_pr, "arbor_fresh");
                 mode1_pool.try_add(p, d_pr, plans[pi].plan_id, "arbor_fresh");
+
+                // For compact RAT plans (e.g. peeled hidden ancestor H covering a small target set),
+                // also test pure starting-values cascade (zero B_arbor pre-bloat) — AND if H is not
+                // already divisible by max(starting_values) >= 7 and has non-zero residuals, also test
+                // the nearest max_sv-divisible shift H' = H + d (|d| <= 6) which often unlocks a
+                // 2-4 op shorter factor-guided chain for H'!
+                if (plans[pi].num_active_virtuals >= 1 && ag.NT <= 8 && pi == 0 &&
+                    std::chrono::steady_clock::now() < plan_dl) {
+                    auto run_sv_rat_variant = [&](const ArborGraph& ag_use, const ArborPlan& pl_use, int pool_id, bool comp_root) {
+                        if (std::chrono::steady_clock::now() >= plan_dl) return;
+                        std::vector<DagNode> sv_init;
+                        sv_init.reserve(p.starting_values.size());
+                        for (i64 s : p.starting_values) sv_init.push_back(DagNode{static_cast<u64>(s), 0, 0, OP_INPUT});
+                        auto d_sv = execute_arbor_cascade(
+                            p, std::move(sv_init), ag_use, pl_use, nullptr, ts, boot, ctx, opts, best_len + 44, plan_dl, comp_root);
+                        if (d_sv.empty()) return;
+                        auto d_sv_pr = prune_and_dedup_dag(p, d_sv);
+                        if (d_sv_pr.empty()) return;
+                        if (std::chrono::steady_clock::now() < plan_dl) {
+                            auto d_sv_pol = fast_polish_dag_for_basin(p, d_sv_pr, ctx, opts, plan_dl);
+                            if (!d_sv_pol.empty() && d_sv_pol.size() <= d_sv_pr.size()) d_sv_pr = std::move(d_sv_pol);
+                        }
+                        try_commit_global(d_sv_pr, "arbor_fresh");
+                        mode1_pool.try_add(p, d_sv_pr, pool_id, "arbor_fresh");
+                    };
+                    run_sv_rat_variant(ag, plans[pi], plans[pi].plan_id + 100, false);
+
+                    i64 max_sv = 0;
+                    for (i64 s : p.starting_values) max_sv = std::max(max_sv, s);
+                    if (max_sv >= 7 && std::chrono::steady_clock::now() < plan_dl) {
+                        int root_h = -1;
+                        for (int v = ag.NT; v < static_cast<int>(ag.nodes.size()); ++v) {
+                            if (plans[pi].active_node[static_cast<size_t>(v)] &&
+                                ag.nodes[static_cast<size_t>(v)].virt_kind == 1) {
+                                root_h = v;
+                                break;
+                            }
+                        }
+                        if (root_h >= 0) {
+                            i64 H0 = ag.nodes[static_cast<size_t>(root_h)].val;
+                            if (H0 > max_sv && (H0 % max_sv) != 0) {
+                                i64 rem_s = H0 % max_sv;
+                                i64 d_dn = -rem_s;
+                                i64 d_up = max_sv - rem_s;
+                                i64 d_best = (std::abs(d_dn) <= std::abs(d_up)) ? d_dn : d_up;
+                                i64 H1 = H0 + d_best;
+                                if (std::abs(d_best) <= 6 && H1 >= 2 && !ag.val_to_node.count(H1)) {
+                                    ArborGraph ag_snap = ag;
+                                    ag_snap.nodes[static_cast<size_t>(root_h)].val = H1;
+                                    bool ok_snap = true;
+                                    std::unordered_set<i64> sv_s(p.starting_values.begin(), p.starting_values.end());
+                                    for (int ei : ag_snap.out_edges[static_cast<size_t>(root_h)]) {
+                                        auto& e = ag_snap.edges[static_cast<size_t>(ei)];
+                                        if (e.kind != AE_RAT || e.u != root_h) continue;
+                                        i64 tv = ag_snap.nodes[static_cast<size_t>(e.to)].val;
+                                        if (static_cast<i128>(e.q) * H1 > static_cast<i128>(p.value_limit)) {
+                                            ok_snap = false;
+                                            break;
+                                        }
+                                        i128 r_new = static_cast<i128>(tv) - static_cast<i128>(e.q) * H1;
+                                        if (r_new < -(1LL << 20) || r_new > (1LL << 20)) {
+                                            ok_snap = false;
+                                            break;
+                                        }
+                                        e.r = static_cast<i64>(r_new);
+                                        score_arbor_edge(e, H1, p.value_limit, sv_s, boot);
+                                    }
+                                    if (ok_snap) {
+                                        run_sv_rat_variant(ag_snap, plans[pi], plans[pi].plan_id + 101, true);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
 
         // --------------------------------------------------------------------
-        // Mode 2: Upgrade 4 — Multi-Cluster Surgical Injection & Reverse-Order Hybrid
-        // Tests 3 targeted surgical masks: Mask_TopAncestor, Mask_Top2Clusters, Mask_AllArbor!
+        // Mode 2: Multi-Cluster Surgical Injection & Reverse-Order Hybrid
+        // Tests 4 targeted surgical masks: Mask_WTRI_Cluster (+ WTRI children-only strike),
+        // Mask_TopAncestor, Mask_Top2Clusters, Mask_AllArbor!
         // --------------------------------------------------------------------
         if (opts.enable_mode2 && std::chrono::steady_clock::now() < m2_dl) {
             struct ClusterJob {
                 size_t plan_idx = 0;
                 std::vector<int> nodes;
                 int n_targets = 0;
+                bool wtri_children_only = false;
             };
             std::vector<ClusterJob> cjobs;
             std::unordered_set<u64> seen_c_masks;
 
-            auto add_cjob = [&](size_t pidx, const std::vector<int>& nds) {
-                if (cjobs.size() >= 4) return;
+            auto add_cjob = [&](size_t pidx, const std::vector<int>& nds, bool children_only = false) {
+                if (cjobs.size() >= 5) return;
                 int nt_in = 0;
-                u64 h = 0x517cc1b727220a95ULL;
+                u64 h = children_only ? 0x9e3779b97f4a7c15ULL : 0x517cc1b727220a95ULL;
                 std::vector<int> s_nds = nds;
                 std::sort(s_nds.begin(), s_nds.end());
                 s_nds.erase(std::unique(s_nds.begin(), s_nds.end()), s_nds.end());
@@ -10697,9 +12200,45 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
                     if (u < ag.NT) ++nt_in;
                     h = splitmix64(h ^ static_cast<u64>(u + 131));
                 }
-                if (nt_in < 2 || nt_in >= ag.NT) return;
-                if (seen_c_masks.insert(h).second) cjobs.push_back(ClusterJob{pidx, std::move(s_nds), nt_in});
+                if (children_only) {
+                    if (nt_in < 1 || nt_in >= ag.NT) return;
+                } else {
+                    if (nt_in < 2 || nt_in >= ag.NT) return;
+                }
+                if (seen_c_masks.insert(h).second) {
+                    cjobs.push_back(ClusterJob{pidx, std::move(s_nds), nt_in, children_only});
+                }
             };
+
+            // Mask 0: Mask_WTRI_Cluster (connected component of AE_WTRI edges + parents, 3..14 targets)
+            // plus ultra-surgical W-TRI children-only strike (drops ONLY AE_WTRI targets, keeping polished parents!)
+            if (ag.num_wtri > 0) {
+                std::vector<size_t> wtri_order;
+                for (size_t pi = 0; pi < plans.size(); ++pi) {
+                    if (plans[pi].name == "Plan_WTRI") wtri_order.push_back(pi);
+                }
+                for (size_t pi = 0; pi < plans.size(); ++pi) {
+                    if (plans[pi].name != "Plan_WTRI") wtri_order.push_back(pi);
+                }
+                for (size_t pidx : wtri_order) {
+                    auto w_mask = extract_wtri_cluster_mask(ag, plans[pidx]);
+                    if (!w_mask.empty()) {
+                        add_cjob(pidx, w_mask, true);   // surgical W-TRI children-only strike first!
+                        add_cjob(pidx, w_mask, false);  // full Mask_WTRI_Cluster (parents + children)
+                        break;
+                    }
+                    // Also handle case where W-TRI covers all NT targets or only 1..2 targets via children-only strike
+                    std::vector<int> w_children;
+                    for (int t = 0; t < ag.NT; ++t) {
+                        int ei = plans[pidx].chosen_in_edge[static_cast<size_t>(t)];
+                        if (ei >= 0 && ag.edges[static_cast<size_t>(ei)].kind == AE_WTRI) w_children.push_back(t);
+                    }
+                    if (!w_children.empty() && static_cast<int>(w_children.size()) < ag.NT) {
+                        add_cjob(pidx, w_children, true);
+                        break;
+                    }
+                }
+            }
 
             // Mask 1: Mask_TopAncestor (single highest-coverage peeled CF-RAT / 2-layer / Diff-GCD tree)
             // Prioritize Plan_CF_MultiHop first, then remaining plans!
@@ -10713,29 +12252,29 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
             for (size_t pidx : plan_order) {
                 auto top_anc = extract_top_ancestor_mask(ag, plans[pidx]);
                 if (!top_anc.empty()) {
-                    add_cjob(pidx, top_anc);
+                    add_cjob(pidx, top_anc, false);
                     break;
                 }
             }
 
             // Mask 2 (Mask_Top2Clusters) & Mask 3 (Mask_AllArbor) across top diverse plans
             for (size_t pidx : plan_order) {
-                if (cjobs.size() >= 3) break;
+                if (cjobs.size() >= 4) break;
                 auto comps = extract_arbor_components(ag, plans[pidx]);
                 if (comps.empty()) continue;
 
                 // Mask_Top2Clusters: union of top 2 connected algebraic clusters
                 std::vector<int> top2 = comps[0];
                 if (comps.size() >= 2) top2.insert(top2.end(), comps[1].begin(), comps[1].end());
-                add_cjob(pidx, top2);
+                add_cjob(pidx, top2, false);
 
                 // Mask_AllArbor: union of all algebraic components |CC| >= 2
                 std::vector<int> all_cc;
                 for (const auto& cc : comps) all_cc.insert(all_cc.end(), cc.begin(), cc.end());
-                add_cjob(pidx, all_cc);
+                add_cjob(pidx, all_cc, false);
 
                 // Fallback top single component if Mask_TopAncestor wasn't triggered (e.g. pure ADD/MUL mixed puzzle)
-                if (cjobs.size() < 3) add_cjob(pidx, comps[0]);
+                if (cjobs.size() < 4) add_cjob(pidx, comps[0], false);
             }
 
             // Refresh D_inc / inc_info if Mode 1 already improved P_best
@@ -10753,25 +12292,31 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
                                 std::chrono::duration<double>(rem_m2 / static_cast<double>(total_m2_steps - ci))));
                 auto d_inj = run_mode2_arbor_inject(
                     p, d_ref, ref_info, ag, plans[cjobs[ci].plan_idx], cjobs[ci].nodes,
-                    ts, boot, ctx, opts, best_len + 36, job_dl);
+                    ts, boot, ctx, opts, best_len + 36, job_dl, cjobs[ci].wtri_children_only);
                 if (!d_inj.empty()) {
                     try_commit_global(d_inj, "arbor_inject");
                     mode2_pool.try_add(p, d_inj, 10 + static_cast<int>(ci), "arbor_inject");
                 }
             }
 
-            // Mode 2B: Reverse-Order Hybrid on highest-coverage cluster job
+            // Mode 2B: Reverse-Order Hybrid on highest-coverage full-cluster job
             if (!cjobs.empty() && std::chrono::steady_clock::now() < m2_dl) {
-                size_t hyb_ci = 0;
-                for (size_t ci = 1; ci < cjobs.size(); ++ci) {
-                    if (cjobs[ci].n_targets > cjobs[hyb_ci].n_targets) hyb_ci = ci;
+                int hyb_ci = -1;
+                for (size_t ci = 0; ci < cjobs.size(); ++ci) {
+                    if (cjobs[ci].wtri_children_only) continue;
+                    if (hyb_ci < 0 || cjobs[ci].n_targets > cjobs[static_cast<size_t>(hyb_ci)].n_targets) {
+                        hyb_ci = static_cast<int>(ci);
+                    }
                 }
-                auto d_hyb = run_mode2_arbor_hybrid(
-                    p, d_ref, ref_info, ag, plans[cjobs[hyb_ci].plan_idx], cjobs[hyb_ci].nodes,
-                    ts, boot, ctx, opts, best_len, best_len + 40, m2_dl);
-                if (!d_hyb.empty()) {
-                    try_commit_global(d_hyb, "arbor_hybrid");
-                    mode2_pool.try_add(p, d_hyb, 50, "arbor_hybrid");
+                if (hyb_ci >= 0) {
+                    auto d_hyb = run_mode2_arbor_hybrid(
+                        p, d_ref, ref_info, ag, plans[cjobs[static_cast<size_t>(hyb_ci)].plan_idx],
+                        cjobs[static_cast<size_t>(hyb_ci)].nodes,
+                        ts, boot, ctx, opts, best_len, best_len + 40, m2_dl);
+                    if (!d_hyb.empty()) {
+                        try_commit_global(d_hyb, "arbor_hybrid");
+                        mode2_pool.try_add(p, d_hyb, 50, "arbor_hybrid");
+                    }
                 }
             }
         }
@@ -10824,6 +12369,7 @@ static OptOutcome optimize_arbor(const Puzzle& p, const ArborOpts& opts, ThreadC
                       << " ag_edges=" << ag.edges.size() << " p0_cov=" << p0_cov << "/" << ag.NT
                       << " virt=" << p0_virt << " l1_rat=" << ag.num_l1_rat
                       << " l2_grand=" << ag.num_l2_grand << " diff_gcd=" << ag.num_diff_gcd
+                      << " wtri=" << ag.num_wtri << "(div=" << ag.num_wtri_div << ",lll=" << ag.num_wtri_lll << ")"
                       << " m1=" << m1_min << " m2=" << m2_min
                       << " best_pre_p3=" << best_len << " jobs=" << jobs.size() << "\n";
         }
@@ -11045,6 +12591,7 @@ int main(int argc, char** argv) {
         else if (arg == "--no-layer2") opts.enable_layer2 = false;
         else if (arg == "--no-diff-gcd") opts.enable_diff_gcd = false;
         else if (arg == "--no-tri") opts.enable_tri = false;
+        else if (arg == "--no-wtri") opts.enable_wtri = false;
         else if (arg == "--no-gcd") opts.enable_gcd = false;
         else if (arg == "--no-polish") opts.enable_polish = false;
         else if (arg == "--no-remat") opts.enable_remat = false;
