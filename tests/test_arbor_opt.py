@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import os
 import subprocess
 import sys
@@ -589,3 +590,315 @@ class TestReproducibilityMonotonicityEdgeCasesAndCli:
         )
         assert proc.returncode == 0, f"Compile check failed: {proc.stderr}"
         assert proc.stderr.strip() == "", f"Compiler warnings in arbor_opt.cpp:\n{proc.stderr}"
+
+
+class TestArborV2CfRatMultiHopDiffGcdAndSurgicalMasks:
+    """Arbor v2 dedicated unit tests:
+    1. Extended CF-RAT Peeling (2 <= p, q <= 4096) invisible to v1 (p <= 14, q <= 28)
+    2. 2-Layer Recursive Multi-Hop Peeling (T -> H -> H_grand) with zero cycles
+    3. Affine Diff-GCD Grid (Signal C, G_diff = 25788, coprime targets, diffs > 2^12)
+    4. Multi-Cluster Surgical Injection (Mask_TopAncestor) on a heavy mixed puzzle.
+    """
+
+    def test_v2_extended_cf_rat_peeling_beyond_v1_bounds(self) -> None:
+        """6 targets T_k = q_k * H + r_k with q_k in {53, 86, 140, 195, 397, 583}, |r_k| <= 64
+        around an ungiven 34-bit hidden ancestor H (54-bit value limit). Completely invisible
+        to v1's p <= 14, q <= 28 bound."""
+        sv = (7, 17, 29)
+        h_hidden = 12345678913  # 34-bit ungiven hidden ancestor
+        assert h_hidden.bit_length() == 34
+        qs = (53, 86, 140, 195, 397, 583)
+        rs = (17, -29, 43, -51, 31, -19)
+        targets = tuple(q * h_hidden + r for q, r in zip(qs, rs))
+        # Ensure all reduced non-integer ratios have p > 14 and q > 28!
+        for i in range(len(qs)):
+            for j in range(i + 1, len(qs)):
+                g = math.gcd(qs[i], qs[j])
+                p_red, q_red = qs[i] // g, qs[j] // g
+                if p_red >= 2:
+                    assert p_red > 14 and q_red > 28
+        vl = max(max(targets) * 2, 1 << 54)
+        puzzle = Puzzle(
+            id="arbor_v2_cf_rat_34bit_h",
+            starting_values=sv,
+            targets=targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated = BaselineSolver().solve(puzzle)
+        assert verify_program(puzzle, bloated).valid
+        in_len = len(bloated)
+
+        opt_v1_bound = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-cf-ext", "--no-mode2", "--no-polish"),
+        )[0]
+        opt_v2_cf = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+        )[0]
+
+        vr_v1 = verify_program(puzzle, opt_v1_bound)
+        vr_v2 = verify_program(puzzle, opt_v2_cf)
+        assert vr_v1.valid, vr_v1.error
+        assert vr_v2.valid, vr_v2.error
+        # With CF-RAT peeling H, all 6 targets collapse dramatically vs both baseline & v1-bound!
+        assert vr_v2.instruction_count <= 42, (
+            f"Expected CF-RAT v2 to compress {in_len} -> <= 42 ops, got {vr_v2.instruction_count}"
+        )
+        assert vr_v2.instruction_count <= vr_v1.instruction_count - 5, (
+            f"Expected CF-RAT v2 ({vr_v2.instruction_count}) to beat v1-bound ({vr_v1.instruction_count}) by >= 5 ops"
+        )
+
+    def test_v2_two_layer_recursive_multihop_peeling(self) -> None:
+        """2-layer hierarchy: G (38-bit) -> H1 = 37*G + 5, H2 = 59*G - 3 -> 6 targets
+        T_k = m_k * H_i +- r_k where m_k*37 > 4096 so ONLY Layer-2 can recover G."""
+        sv = (7, 13, 19)
+        g_grand = (1 << 37) + 13579247891  # 38-bit ungiven grandparent (>= 2^14)
+        assert g_grand.bit_length() == 38
+        h1 = 37 * g_grand + 5
+        h2 = 59 * g_grand - 3
+        targets = (
+            113 * h1 + 7,
+            157 * h1 - 11,
+            211 * h1 + 19,
+            101 * h2 - 9,
+            149 * h2 + 13,
+            197 * h2 - 23,
+        )
+        vl = max(targets) * 2 + 100000
+        puzzle = Puzzle(
+            id="arbor_v2_layer2_multihop",
+            starting_values=sv,
+            targets=targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated = BaselineSolver().solve(puzzle)
+        assert verify_program(puzzle, bloated).valid
+        in_len = len(bloated)
+
+        opt_l1_only = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-layer2", "--no-mode2", "--no-polish"),
+        )[0]
+        opt_l2 = optimize_programs(
+            [puzzle],
+            [bloated],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+        )[0]
+
+        vr_l1 = verify_program(puzzle, opt_l1_only)
+        vr_l2 = verify_program(puzzle, opt_l2)
+        assert vr_l1.valid, vr_l1.error
+        assert vr_l2.valid, vr_l2.error
+        assert vr_l2.instruction_count <= 52, (
+            f"Expected 2-layer peeling to compress {in_len} -> <= 52 ops, got {vr_l2.instruction_count}"
+        )
+        assert vr_l2.instruction_count < vr_l1.instruction_count, (
+            f"Expected 2-layer peeling ({vr_l2.instruction_count}) to strictly beat L1-only ({vr_l1.instruction_count})"
+        )
+
+    def test_v2_affine_diff_gcd_grid_signal_c(self) -> None:
+        """50-bit puzzles with 6 pairwise-coprime targets (gcd(T_i, T_j) == 1, no ADD <= 2^12)
+        sharing G_diff: (A) G_diff = 25788 collapses cluster tightly; (B) large-step
+        G_diff = 25788 * 200 (diffs > 2^26, zero AE_ADD edges!) strictly crushes --no-diff-gcd."""
+        sv = (11, 17, 23)
+
+        # Part A: exact G_diff = 25788 with 6 strictly pairwise-coprime 50-bit targets
+        g_diff_a = 25788
+        offsets_a = (0, 1, 4, 11, 24, 43)
+        base_a = (1 << 49) + 123456789101
+        targets_a: tuple[int, ...] = ()
+        for step in range(10000):
+            cand = tuple(base_a + 2 * step + c * g_diff_a for c in offsets_a)
+            if all(
+                math.gcd(cand[i], cand[j]) == 1
+                for i in range(len(cand))
+                for j in range(i + 1, len(cand))
+            ):
+                targets_a = cand
+                break
+        assert len(targets_a) == 6 and max(targets_a).bit_length() == 50
+        for i in range(len(targets_a) - 1):
+            assert targets_a[i + 1] - targets_a[i] >= g_diff_a > (1 << 12)
+        puz_a = Puzzle(
+            id="arbor_v2_affine_diff_gcd_25788",
+            starting_values=sv,
+            targets=targets_a,
+            value_limit=max(targets_a) * 2 + 100000,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated_a = BaselineSolver().solve(puz_a)
+        assert verify_program(puz_a, bloated_a).valid
+        opt_a = optimize_programs(
+            [puz_a],
+            [bloated_a],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+        )[0]
+        vr_a = verify_program(puz_a, opt_a)
+        assert vr_a.valid, vr_a.error
+        assert vr_a.instruction_count <= 40, (
+            f"Expected Diff-GCD (25788) to compress {len(bloated_a)} -> <= 40 ops, got {vr_a.instruction_count}"
+        )
+
+        # Part B: large-step G_diff = 25788 * 200 = 5,157,600 where consecutive diffs > 2^26 (0 AE_ADD edges!)
+        g_diff_b = 25788 * 200
+        offsets_b = (0, 14, 29, 46, 65, 86)  # consecutive k = 14, 15, 17, 19, 21 (all > 2^26!)
+        base_b = (1 << 49) + 234567891013
+        targets_b: tuple[int, ...] = ()
+        for step in range(10000):
+            cand = tuple(base_b + 2 * step + c * g_diff_b for c in offsets_b)
+            if all(
+                math.gcd(cand[i], cand[j]) == 1
+                for i in range(len(cand))
+                for j in range(i + 1, len(cand))
+            ):
+                targets_b = cand
+                break
+        assert len(targets_b) == 6 and max(targets_b).bit_length() == 50
+        for i in range(len(targets_b) - 1):
+            assert targets_b[i + 1] - targets_b[i] > (1 << 26)
+        puz_b = Puzzle(
+            id="arbor_v2_affine_diff_gcd_large_step",
+            starting_values=sv,
+            targets=targets_b,
+            value_limit=max(targets_b) * 2 + 100000,
+            registers=NUM_REGISTERS,
+            family="shared",
+        )
+        bloated_b = BaselineSolver().solve(puz_b)
+        assert verify_program(puz_b, bloated_b).valid
+
+        opt_no_dg = optimize_programs(
+            [puz_b],
+            [bloated_b],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-diff-gcd", "--no-mode2", "--no-polish"),
+        )[0]
+        opt_dg = optimize_programs(
+            [puz_b],
+            [bloated_b],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=5.0,
+            seed=42,
+            extra_args=("--no-mode2", "--no-polish"),
+        )[0]
+
+        vr_no = verify_program(puz_b, opt_no_dg)
+        vr_dg = verify_program(puz_b, opt_dg)
+        assert vr_no.valid, vr_no.error
+        assert vr_dg.valid, vr_dg.error
+        assert vr_dg.instruction_count <= 45, (
+            f"Expected large-step Diff-GCD to compress {len(bloated_b)} -> <= 45 ops, got {vr_dg.instruction_count}"
+        )
+        assert vr_dg.instruction_count <= vr_no.instruction_count - 15, (
+            f"Expected Diff-GCD ({vr_dg.instruction_count}) to crush no-Diff-GCD ({vr_no.instruction_count}) by >= 15 ops"
+        )
+
+    def test_v2_surgical_mask_top_ancestor_on_heavy_mixed_puzzle(self) -> None:
+        """Heavy mixed puzzle: 12 already-tight independent targets (2 ops each = 24 ops)
+        + 6 bloated CF-RAT targets sharing a 34-bit hidden ancestor H. Mode 2 Mask_TopAncestor
+        collapses ONLY the CF-RAT cluster with zero damage to independent targets."""
+        sv = (3, 5, 7, 11, 13, 17, 19, 23)
+        # 12 already-tight independent targets (2 ops each = 24 ops total, distinct registers 8..31)
+        indep_prog: list[list[object]] = []
+        indep_targets_list: list[int] = []
+        pairs = [
+            (0, 7, 6), (1, 6, 5), (2, 5, 4), (3, 4, 7),
+            (0, 6, 5), (1, 7, 4), (2, 6, 7), (3, 5, 6),
+            (4, 7, 2), (5, 6, 3), (4, 5, 7), (6, 7, 1),
+        ]
+        # Build 12 distinct 2-op values (a*b + c)
+        seen_vals = set(sv)
+        reg_cursor = len(sv)
+        for a_i, b_i, c_i in pairs:
+            prod = sv[a_i] * sv[b_i]
+            val = prod + sv[c_i]
+            assert val not in seen_vals
+            seen_vals.add(val)
+            indep_prog.append(["*", a_i, b_i, reg_cursor])
+            indep_prog.append(["+", reg_cursor, c_i, reg_cursor + 1])
+            indep_targets_list.append(val)
+            reg_cursor += 2
+        assert len(indep_prog) == 24
+
+        # 6 CF-RAT targets sharing 34-bit H with q_k in {53, 86, 140, 195, 397, 583}
+        h_hidden = 12345678913
+        cf_targets = (
+            53 * h_hidden + 11,
+            86 * h_hidden - 17,
+            140 * h_hidden + 23,
+            195 * h_hidden - 31,
+            397 * h_hidden + 19,
+            583 * h_hidden - 13,
+        )
+        all_targets = tuple(indep_targets_list) + cf_targets
+        vl = max(all_targets) * 2 + 100000
+        puzzle = Puzzle(
+            id="arbor_v2_mixed_surgical_top_ancestor",
+            starting_values=sv,
+            targets=all_targets,
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="mixed",
+        )
+
+        # Incumbent = tight 24-op independent prefix + bloated binary chains for the 6 CF-RAT targets
+        inc_prog = [list(ins) for ins in indep_prog]
+        inc_prog.append(["/", 0, 0, 34])  # r34 = 1
+        for idx, ct in enumerate(cf_targets):
+            _append_binary_chain(inc_prog, ct, reg_one=34, reg_acc=35 + idx)
+        assert verify_program(puzzle, inc_prog).valid
+        in_len = len(inc_prog)
+        assert in_len >= 320
+
+        stats: dict[str, Any] = {}
+        opt = optimize_programs(
+            [puzzle],
+            [inc_prog],
+            engine="arbor",
+            sa_iters=0,
+            time_per_puzzle=6.0,
+            seed=42,
+            extra_args=("--no-mode1", "--no-polish"),
+            stats_out=stats,
+        )[0]
+        vr = verify_program(puzzle, opt)
+        assert vr.valid, vr.error
+        # Keeps 24-op independent targets intact + collapses 6 CF-RAT targets into ~30-45 ops!
+        assert vr.instruction_count <= 78, (
+            f"Expected Mode 2 Mask_TopAncestor to slash {in_len} -> <= 78 ops, got {vr.instruction_count}"
+        )
+        aw = stats.get("arbor_wins", {})
+        assert aw.get("arbor_inject", 0) + aw.get("arbor_hybrid", 0) >= 1
