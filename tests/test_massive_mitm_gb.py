@@ -637,3 +637,155 @@ class TestSchedulerV2BasinsReproAndCli:
         )
         assert proc.returncode == 0, f"Compilation failed:\n{proc.stderr}"
         assert proc.stderr.strip() == "", f"Expected 0 compiler warnings, got:\n{proc.stderr}"
+
+
+class TestSuperClusterV2Upgrades:
+    """Super-Cluster v2 proofs: --no-r4 E1_R3 decoupling, 2-op new-node bridge, algebraic-affinity + 2-op hub."""
+
+    def test_no_r4_keeps_engine1_r3_active_and_low_ram(self) -> None:
+        # Target = e1_r3_a * e1_r3_b (exact 7-op E1_R3 * E1_R3).
+        # With --no-r4 --no-engine2 --no-beam --no-cluster-ruin, ONLY decoupled Engine 1 R_3 can solve it!
+        sv = (131, 137, 139, 149, 257, 263)
+        e1_r3_a = ((sv[0] * sv[1]) + sv[2]) * sv[3]  # 3 ops (E1_R3)
+        e1_r3_b = ((sv[4] * sv[5]) - sv[0]) + sv[1]  # 3 ops (E1_R3)
+        t_val = e1_r3_a * e1_r3_b                    # 7 ops (E1_R3 * E1_R3)
+        vl = t_val * 2 + 1000
+
+        prog: list[list[object]] = [["/", 0, 0, 47]]
+        _append_binary_chain(prog, t_val, reg_one=47, reg_acc=46)
+        puzzle = _make_puzzle("mmgb_v2_no_r4_e1_r3", sv, (t_val,), value_limit=vl)
+        assert verify_program(puzzle, prog).valid
+
+        stats: dict = {}
+        opt = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=0,
+            r2_cap=100000,
+            r3_cap=200000,
+            r4_cap=200000,
+            max_ram_gb=1.0,
+            time_per_puzzle=6.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            extra_args=("--no-engine2", "--no-beam"),
+            stats_out=stats,
+        )[0]
+        res = verify_program(puzzle, opt)
+        assert res.valid, res.error
+        assert stats["r4_entries"] == 0, f"Expected r4_entries == 0 under --no-r4, got {stats['r4_entries']}"
+        assert stats["e1_r3_entries"] > 0, f"Expected Engine 1 R_3 active under --no-r4, got {stats}"
+        assert stats["peak_ram_mb"] < 750.0, f"Expected RAM-lean < 750 MB, got {stats['peak_ram_mb']}"
+        assert len(opt) <= 7, f"Expected decoupled E1_R3 * E1_R3 in <= 7 ops, got {len(opt)}: {opt}"
+        assert stats["mmgb_wins"]["leaf_r3"] >= 1
+
+    def test_2op_new_node_bridge_cluster_rebuild(self) -> None:
+        # T_0 = sv[4]*sv[5] + sv[6] (2 ops in static cr2).
+        # T_1 = (T_0 * sv[7]) + sv[0] (4 ops from sv, NOT in static cr2, NOT 1-op from N_new,
+        #       but exact 2-op bridge anchored on T_0 in N_new!).
+        # Initial program builds T_0 via a bloated 16+ op chain and derives T_1 in 2 ops from T_0,
+        # locking T_0 (excl(T_0) == 0, excl(T_1) == 2). With --no-engine1 --no-engine2 --no-beam,
+        # ONLY Step 2A + Upgrade 3A (probe_2op_new_node_bridge) can compress {T_0, T_1} to 4 ops!
+        sv = (131, 137, 139, 149, 257, 263, 269, 271)
+        t0 = sv[4] * sv[5] + sv[6]        # 67,860 (2 ops from sv)
+        t1 = t0 * sv[7] + sv[0]           # 18,390,191 (2 ops from t0, 4 ops from sv)
+        vl = t1 * 2 + 1000
+
+        prog: list[list[object]] = [["/", 0, 0, 47]]
+        _append_binary_chain(prog, t0, reg_one=47, reg_acc=40)
+        prog.append(["*", 40, 7, 41])
+        prog.append(["+", 41, 0, 41])
+        assert len(prog) >= 18
+
+        puzzle = _make_puzzle("mmgb_v2_2op_bridge", sv, (t0, t1), value_limit=vl)
+        assert verify_program(puzzle, prog).valid
+
+        stats: dict = {}
+        opt = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=2,
+            r2_cap=100000,
+            r3_cap=100000,
+            r4_cap=100000,
+            max_ram_gb=1.0,
+            time_per_puzzle=5.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=False,
+            extra_args=("--no-engine1", "--no-engine2", "--no-beam"),
+            stats_out=stats,
+        )[0]
+        res = verify_program(puzzle, opt)
+        assert res.valid, res.error
+        assert len(opt) <= 4, f"Expected 2-op new-node bridge cluster rebuild <= 4 ops, got {len(opt)}: {opt}"
+        assert stats["mmgb_wins"]["cluster_fan2"] >= 1
+        assert stats["cluster_bridge_hits"] >= 1
+
+    def test_algebraic_affinity_virtual_pair_and_common_quotient_2op_hub(self) -> None:
+        # Disjoint targets (shared_cnt == 0!) sharing a 2-op common-quotient congruence hub:
+        #   h = sv[4]*sv[5] + sv[6] = 1,023,136 (2 ops in R_2(d_base))
+        #   T_1 = h * sv[7] + sv[0]  (q_1 = 1997 in V_base)
+        #   T_2 = h * sv[3] - sv[1]  (q_2 = 1999 in V_base; bitlen(T_2-T_1) <= max_bl - 10!)
+        # Built initially as completely disjoint binary chains (shared_cnt == 0, excl >= 20 each).
+        # Algebraic-Affinity Virtual Pair detects {T_1, T_2}, Step 2B recovers h = round(T_1 / 1997)
+        # as a 2-op hub from cr2, and rebuilds {T_1, T_2} jointly in 6 ops, strictly beating --no-cluster-ruin!
+        sv = (131, 137, 139, 1999, 1009, 1013, 1019, 1997)
+        h_val = sv[4] * sv[5] + sv[6]       # 1,023,136 (2 ops in R_2)
+        t1 = h_val * sv[7] + sv[0]          # 2,043,202,723 (31-bit)
+        t2 = h_val * sv[3] - sv[1]          # 2,045,248,727 (31-bit; diff = 2,046,004 -> 21-bit, gap == 10!)
+        assert max(t1.bit_length(), t2.bit_length()) - (t2 - t1).bit_length() >= 10
+        vl = t2 * 2 + 1000
+
+        prog: list[list[object]] = [["/", 0, 0, 47]]
+        _append_binary_chain(prog, t1, reg_one=47, reg_acc=40)
+        _append_binary_chain(prog, t2, reg_one=47, reg_acc=41)
+        puzzle = _make_puzzle("mmgb_v2_affinity_hub", sv, (t1, t2), value_limit=vl)
+        assert verify_program(puzzle, prog).valid
+
+        stats_no_cl: dict = {}
+        opt_no_cl = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=2,
+            r2_cap=100000,
+            r3_cap=150000,
+            r4_cap=150000,
+            max_ram_gb=1.0,
+            time_per_puzzle=5.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            extra_args=("--no-engine1", "--no-engine2", "--no-beam"),
+            stats_out=stats_no_cl,
+        )[0]
+
+        stats_v2: dict = {}
+        opt_v2 = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=2,
+            r2_cap=100000,
+            r3_cap=150000,
+            r4_cap=150000,
+            max_ram_gb=1.0,
+            time_per_puzzle=5.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=False,
+            extra_args=("--no-engine1", "--no-engine2", "--no-beam"),
+            stats_out=stats_v2,
+        )[0]
+
+        res_no = verify_program(puzzle, opt_no_cl)
+        res_v2 = verify_program(puzzle, opt_v2)
+        assert res_no.valid, res_no.error
+        assert res_v2.valid, res_v2.error
+        assert len(opt_v2) <= 6, f"Expected common-quotient 2-op hub rebuild <= 6 ops, got {len(opt_v2)}: {opt_v2}"
+        assert len(opt_v2) < len(opt_no_cl)
+        assert (stats_v2["mmgb_wins"]["hub_inject"] + stats_v2["mmgb_wins"]["cluster_fan2"]) >= 1

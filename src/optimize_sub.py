@@ -701,6 +701,8 @@ def optimize_programs(
     max_peak_ram_mb = 0.0
     max_r3_entries = 0
     max_r4_entries = 0
+    max_e1_r3_entries = 0
+    total_cluster_bridge_hits = 0
     for puzzle, orig_prog, raw_line in zip(puzzles, parsed_inputs, out_lines):
         rec = json.loads(raw_line)
         if rec.get("id") != puzzle.id:
@@ -715,6 +717,8 @@ def optimize_programs(
             max_r3_entries = max(max_r3_entries, int(rec["r3_entries"]))
         if "r4_entries" in rec:
             max_r4_entries = max(max_r4_entries, int(rec["r4_entries"]))
+        if "e1_r3_entries" in rec:
+            max_e1_r3_entries = max(max_e1_r3_entries, int(rec["e1_r3_entries"]))
         cand: Program = rec["program"]
         orig_res = verify_program(puzzle, orig_prog)
         cand_res = verify_program(puzzle, cand)
@@ -724,6 +728,8 @@ def optimize_programs(
             optimized.append(cand)
             if "remat_wins" in rec:
                 total_remat_wins += int(rec["remat_wins"])
+            if "cluster_bridge_hits" in rec:
+                total_cluster_bridge_hits += int(rec["cluster_bridge_hits"])
             bwin = rec.get("basin_win")
             if isinstance(bwin, str) and bwin in basin_wins:
                 basin_wins[bwin] += 1
@@ -756,6 +762,8 @@ def optimize_programs(
             stats_out["peak_ram_mb"] = round(max_peak_ram_mb, 2)
             stats_out["r3_entries"] = max_r3_entries
             stats_out["r4_entries"] = max_r4_entries
+            stats_out["e1_r3_entries"] = max_e1_r3_entries
+            stats_out["cluster_bridge_hits"] = total_cluster_bridge_hits
             stats_out["archived_basins"] = total_archived_basins
     return optimized
 
@@ -1468,6 +1476,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary["peak_ram_mb"] = float(opt_extra_stats.get("peak_ram_mb", 0.0))
         summary["r3_entries"] = int(opt_extra_stats.get("r3_entries", 0))
         summary["r4_entries"] = int(opt_extra_stats.get("r4_entries", 0))
+        summary["e1_r3_entries"] = int(opt_extra_stats.get("e1_r3_entries", 0))
+        summary["cluster_bridge_hits"] = int(opt_extra_stats.get("cluster_bridge_hits", 0))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
             summary["basins_archive"] = str(export_basins_path)
@@ -1554,6 +1564,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(
             f"MMGB wins: {summary['mmgb_wins']} | "
             f"r3_entries={summary['r3_entries']:,} | r4_entries={summary['r4_entries']:,} | "
+            f"e1_r3_entries={summary['e1_r3_entries']:,} | bridge_hits={summary['cluster_bridge_hits']} | "
             f"peak_ram_mb={summary['peak_ram_mb']:.2f} | "
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"
