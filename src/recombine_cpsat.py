@@ -19,7 +19,7 @@ import statistics
 import subprocess
 import sys
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -123,6 +123,7 @@ class DagSchedulerClient:
         trials: int | None = None,
         seed: int | None = None,
         max_remat_clones: int = 0,
+        anchor_values: Sequence[int] | None = None,
     ) -> dict[str, Any]:
         proc = self._ensure_started()
         assert proc.stdin is not None and proc.stdout is not None
@@ -137,6 +138,8 @@ class DagSchedulerClient:
             "seed": self.seed if seed is None else seed,
             "max_remat_clones": max(0, int(max_remat_clones)),
         }
+        if anchor_values:
+            payload["anchor_values"] = [int(v) for v in anchor_values]
         proc.stdin.write(json.dumps(payload, separators=(",", ":")) + "\n")
         proc.stdin.flush()
         resp_line = proc.stdout.readline()
@@ -174,6 +177,7 @@ def schedule_dag(
     trials: int = 128,
     seed: int = 42,
     max_remat_clones: int = 0,
+    anchor_values: Sequence[int] | None = None,
     binary_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """One-shot compilation of a Value-DAG into a 48-register program."""
@@ -184,7 +188,46 @@ def schedule_dag(
             trials=trials,
             seed=seed,
             max_remat_clones=max_remat_clones,
+            anchor_values=anchor_values,
         )
+
+
+def _extract_anchor_values(puzzle: Puzzle, prog: Program | None) -> list[int]:
+    """Simulate a valid program and return unique non-starting values in chronological order."""
+    if not prog:
+        return []
+    regs: list[int | None] = [None] * puzzle.registers
+    for idx, sv in enumerate(puzzle.starting_values):
+        regs[idx] = sv
+    start_set = set(puzzle.starting_values)
+    seen: set[int] = set()
+    ordered: list[int] = []
+    for op, i, j, d in prog:
+        a = regs[int(i)]
+        b = regs[int(j)]
+        if a is None or b is None:
+            return []
+        if op == "+":
+            res = a + b
+        elif op == "-":
+            if a <= b:
+                return []
+            res = a - b
+        elif op == "*":
+            res = a * b
+        elif op == "/":
+            if b <= 0 or a % b != 0:
+                return []
+            res = a // b
+        else:
+            return []
+        if res < 1 or res > puzzle.value_limit:
+            return []
+        regs[int(d)] = res
+        if res not in start_set and res not in seen:
+            seen.add(res)
+            ordered.append(res)
+    return ordered
 
 
 def _simulate_program_values(puzzle: Puzzle, prog: Program) -> set[int]:
@@ -273,7 +316,7 @@ class DagAugmentClient:
         *,
         max_nodes: int = 1800,
         max_recipes: int = 9500,
-        max_programs: int = 24,
+        max_programs: int = 32,
         max_cross_per_node: int = 16,
     ) -> None:
         self.bin_path = _resolve_binary(binary_path)
@@ -373,7 +416,7 @@ def select_diverse_programs(
     puzzle: Puzzle,
     programs: Sequence[Program | str],
     *,
-    max_programs: int = 24,
+    max_programs: int = 32,
 ) -> list[Program]:
     """Select up to `max_programs` valid candidates: always keep shortest incumbent first,
     then greedily maximize value-set novelty with a `+0.35` prefix-advantage bonus for
@@ -440,7 +483,7 @@ def augment_puzzles(
     *,
     max_nodes: int = 1800,
     max_recipes: int = 9500,
-    max_programs: int = 24,
+    max_programs: int = 32,
     max_cross_per_node: int = 16,
     binary_path: str | Path | None = None,
     timeout_sec: float | None = None,
@@ -558,21 +601,678 @@ def _build_dag_nodes_from_cpsat(
     return dag_nodes
 
 
+def _find_active_cycles_and_ranks(
+    active_nodes: Sequence[int],
+    active_rec_by_node: dict[int, tuple[int, int, int, str]],
+    n_s: int,
+) -> tuple[list[list[int]], dict[int, int]]:
+    """Run O(V) Kahn topological sort on the active recipe graph.
+
+    If acyclic, returns `([], ranks_sol)` with exact longest-path ranks (`>= 1`).
+    If cyclic, returns `(cycle_recipe_lists, {})` containing distinct chordless
+    shortest directed cycles (each represented by its active recipe IDs).
+    """
+    active_set = set(active_nodes)
+    indeg: dict[int, int] = {v: 0 for v in active_nodes}
+    children: dict[int, list[int]] = defaultdict(list)
+
+    for v in active_nodes:
+        _r_idx, a, b, _op = active_rec_by_node[v]
+        if a >= n_s and a in active_set:
+            children[a].append(v)
+            indeg[v] += 1
+        if b >= n_s and b != a and b in active_set:
+            children[b].append(v)
+            indeg[v] += 1
+
+    ranks: dict[int, int] = {}
+    q: deque[int] = deque()
+    for v in active_nodes:
+        if indeg[v] == 0:
+            ranks[v] = 1
+            q.append(v)
+
+    topo_count = 0
+    while q:
+        u = q.popleft()
+        topo_count += 1
+        ru = ranks[u]
+        for nxt in children.get(u, ()):
+            nr = ru + 1
+            if nr > ranks.get(nxt, 0):
+                ranks[nxt] = nr
+            indeg[nxt] -= 1
+            if indeg[nxt] == 0:
+                q.append(nxt)
+
+    if topo_count == len(active_nodes):
+        return [], ranks
+
+    # Cyclic active subgraph: every node in rem_set has at least one parent in rem_set.
+    rem_nodes = [v for v in active_nodes if indeg[v] > 0]
+    rem_set = set(rem_nodes)
+    dep_adj: dict[int, list[int]] = {}
+    for v in rem_nodes:
+        _r_idx, a, b, _op = active_rec_by_node[v]
+        deps: list[int] = []
+        if a >= n_s and a in rem_set:
+            deps.append(a)
+        if b >= n_s and b != a and b in rem_set:
+            deps.append(b)
+        dep_adj[v] = deps
+
+    found_cycles: list[list[int]] = []
+    seen_sigs: set[frozenset[int]] = set()
+    covered_nodes: set[int] = set()
+
+    for start in rem_nodes:
+        if start in covered_nodes:
+            continue
+        if len(found_cycles) >= 16:
+            break
+
+        # BFS in depends-on graph (out-degree <= 2) for shortest directed cycle through `start`
+        parent_map: dict[int, int] = {}
+        bq: deque[int] = deque()
+        hit_end: int | None = None
+        for nxt in dep_adj.get(start, ()):
+            if nxt == start:
+                hit_end = start
+                break
+            if nxt not in parent_map:
+                parent_map[nxt] = start
+                bq.append(nxt)
+
+        while bq and hit_end is None:
+            u = bq.popleft()
+            for nxt in dep_adj.get(u, ()):
+                if nxt == start:
+                    hit_end = u
+                    break
+                if nxt not in parent_map:
+                    parent_map[nxt] = u
+                    bq.append(nxt)
+
+        if hit_end is None:
+            continue
+
+        # Reconstruct directed cycle [start, ..., hit_end] with edges cyc[i] -> cyc[(i+1)%k]
+        if hit_end == start:
+            cyc = [start]
+        else:
+            rev = [hit_end]
+            cur = hit_end
+            while cur != start:
+                cur = parent_map[cur]
+                rev.append(cur)
+            rev.reverse()
+            cyc = rev
+
+        # Tighten to strictly chordless elementary cycle
+        while len(cyc) > 2:
+            pos_map = {node: idx for idx, node in enumerate(cyc)}
+            k = len(cyc)
+            shortened = False
+            for i, u in enumerate(cyc):
+                nxt_i = (i + 1) % k
+                for nbr in dep_adj.get(u, ()):
+                    j = pos_map.get(nbr)
+                    if j is not None and j != nxt_i:
+                        if j == i:
+                            cyc = [u]
+                        elif j < i:
+                            cyc = cyc[j : i + 1]
+                        else:
+                            cyc = cyc[j:] + cyc[: i + 1]
+                        shortened = True
+                        break
+                if shortened:
+                    break
+            if not shortened:
+                break
+
+        cyc_recs = [active_rec_by_node[u][0] for u in cyc]
+        sig = frozenset(cyc_recs)
+        if sig not in seen_sigs:
+            seen_sigs.add(sig)
+            found_cycles.append(cyc_recs)
+            covered_nodes.update(cyc)
+
+    return found_cycles, {}
+
+
+def _compute_incumbent_ranks_and_weights(
+    valid_recipes: Sequence[tuple[int, int, int, str, int]],
+    n_s: int,
+    inc_node_set: set[int],
+    inc_rec_set: set[int],
+    inc_ranks_raw: Sequence[int] | dict[int, int] | None,
+) -> tuple[dict[int, int], dict[int, int]]:
+    """Compute incumbent rank map and per-recipe disruption weights `w_r in {0, 1, 2, 3}`.
+
+    - `w_r = 0`: exact incumbent recipe (`r_idx in inc_rec_set`),
+    - `w_r = 1`: non-incumbent recipe forward-compatible with incumbent ranks,
+    - `w_r = 2`: cross-recipe introducing a brand-new dependency between two existing
+                 incumbent nodes with `inc_rank[p] < inc_rank[out]`,
+    - `w_r = 3`: rank-inverting recipe (`a` or `b` in `inc_node_set`, `out` in `inc_node_set`,
+                 and `inc_rank[p] >= inc_rank[out]`).
+    """
+    inc_ranks_map: dict[int, int] = {}
+    if isinstance(inc_ranks_raw, dict):
+        for k, v in inc_ranks_raw.items():
+            if int(v) >= 1:
+                inc_ranks_map[int(k)] = int(v)
+    elif inc_ranks_raw is not None:
+        for idx, rv in enumerate(inc_ranks_raw):
+            if int(rv) >= 1:
+                inc_ranks_map[idx] = int(rv)
+
+    inc_parents_of: dict[int, set[int]] = defaultdict(set)
+    inc_rec_by_out: dict[int, tuple[int, int, int, str]] = {}
+    for r_idx, a, b, op, out in valid_recipes:
+        if r_idx in inc_rec_set:
+            inc_parents_of[out].add(a)
+            inc_parents_of[out].add(b)
+            inc_rec_by_out[out] = (r_idx, a, b, op)
+
+    # Derive exact Kahn ranks if incumbent_ranks were omitted (e.g. synthetic tests)
+    if inc_node_set and len(inc_ranks_map) < len(inc_node_set):
+        present_inc = [v for v in inc_node_set if v in inc_rec_by_out]
+        if len(present_inc) == len(inc_node_set):
+            cycs, kahn_rks = _find_active_cycles_and_ranks(present_inc, inc_rec_by_out, n_s)
+            if not cycs:
+                inc_ranks_map = kahn_rks
+
+    weights: dict[int, int] = {}
+    for r_idx, a, b, _op, out in valid_recipes:
+        if r_idx in inc_rec_set:
+            weights[r_idx] = 0
+        elif out in inc_node_set:
+            rk_out = inc_ranks_map.get(out, 0)
+            inv_a = a in inc_node_set and inc_ranks_map.get(a, 0) >= rk_out > 0
+            inv_b = b in inc_node_set and inc_ranks_map.get(b, 0) >= rk_out > 0
+            if inv_a or inv_b:
+                weights[r_idx] = 3
+            else:
+                inc_ps = inc_parents_of.get(out, ())
+                new_dep_a = a in inc_node_set and a not in inc_ps
+                new_dep_b = b in inc_node_set and b not in inc_ps
+                weights[r_idx] = 2 if (new_dep_a or new_dep_b) else 1
+        else:
+            weights[r_idx] = 1
+    return inc_ranks_map, weights
+
+
+class _LazyCycleStopCallback(cp_model.CpSolverSolutionCallback):
+    """Immediately halts a lazy CP-SAT round the instant a cyclic incumbent is found.
+
+    Because CP-SAT tightens its internal upper bound to `obj(x_cyc) - 1`, any time spent
+    after finding a cyclic incumbent `x_cyc` cannot improve over `x_cyc` with a higher-cost
+    acyclic DAG. Stopping immediately extracts all chordless cycle cuts in milliseconds
+    while letting acyclic solutions run uninterrupted to prove optimality.
+    """
+
+    def __init__(
+        self,
+        non_start_nodes: Sequence[int],
+        stage_recipes: Sequence[tuple[int, int, int, str, int]],
+        use_vars: dict[int, cp_model.IntVar],
+        rec_vars: dict[int, cp_model.IntVar],
+        n_s: int,
+    ) -> None:
+        super().__init__()
+        self._non_start_nodes = non_start_nodes
+        self._stage_recipes = stage_recipes
+        self._use = use_vars
+        self._rec = rec_vars
+        self._n_s = n_s
+        self.found_cycles: list[list[int]] = []
+        self.last_acyclic: tuple[list[int], dict[int, tuple[int, int, int, str]], list[int], dict[int, int]] | None = None
+        self.stopped_on_cycle: bool = False
+
+    def on_solution_callback(self) -> None:
+        active_nodes = [v for v in self._non_start_nodes if self.BooleanValue(self._use[v])]
+        active_rec_by_node: dict[int, tuple[int, int, int, str]] = {}
+        active_rec_ids: list[int] = []
+        for r_idx, a, b, op, out in self._stage_recipes:
+            if self.BooleanValue(self._rec[r_idx]):
+                active_rec_by_node[out] = (r_idx, a, b, op)
+                active_rec_ids.append(r_idx)
+
+        cycles_recs, ranks_sol = _find_active_cycles_and_ranks(
+            active_nodes, active_rec_by_node, self._n_s
+        )
+        if cycles_recs:
+            self.found_cycles = cycles_recs
+            self.stopped_on_cycle = True
+            self.StopSearch()
+        else:
+            self.last_acyclic = (active_nodes, active_rec_by_node, active_rec_ids, ranks_sol)
+
+
+def _solve_cpsat_stage(
+    puzzle: Puzzle,
+    nodes_vals: Sequence[int],
+    n_s: int,
+    non_start_nodes: Sequence[int],
+    target_non_start: Sequence[int],
+    target_set: set[int],
+    stage_recipes: Sequence[tuple[int, int, int, str, int]],
+    *,
+    inc_node_set: set[int],
+    inc_rec_set: set[int],
+    inc_ranks_map: dict[int, int],
+    recipe_weights: dict[int, int],
+    best_prog: Program | None,
+    best_len: int | None,
+    anchor_values: list[int],
+    deadline: float,
+    strict_only: bool,
+    max_retries: int,
+    cp_workers: int,
+    seed: int,
+    trials: int,
+    allow_remat: bool,
+    acyclicity_mode: str,
+    reg_tiebreak: bool,
+    eff_scheduler: DagSchedulerClient,
+    initial_upper_obj: int | None,
+    allow_inc_hint: bool,
+) -> dict[str, Any]:
+    """Run one CP-SAT stage (Pure-Boolean Lazy + 2-Cycle Pair Cuts, or Big-M) with retries."""
+    model = cp_model.CpModel()
+    use: dict[int, cp_model.IntVar] = {}
+    for v in non_start_nodes:
+        use[v] = model.NewBoolVar(f"u_{v}")
+
+    for t in target_non_start:
+        if t in use:
+            model.Add(use[t] == 1)
+
+    recipes_by_out: dict[int, list[int]] = defaultdict(list)
+    consumers_of: dict[int, list[int]] = defaultdict(list)
+    pair_recs: dict[tuple[int, int], list[int]] = defaultdict(list)
+    rec: dict[int, cp_model.IntVar] = {}
+
+    for r_idx, a, b, _op, out in stage_recipes:
+        rv = model.NewBoolVar(f"r_{r_idx}")
+        rec[r_idx] = rv
+        recipes_by_out[out].append(r_idx)
+        if a >= n_s:
+            consumers_of[a].append(r_idx)
+            pair_recs[(a, out)].append(r_idx)
+        if b >= n_s and b != a:
+            consumers_of[b].append(r_idx)
+            pair_recs[(b, out)].append(r_idx)
+
+    # Every active non-starting node MUST be produced by exactly one active recipe
+    for v in non_start_nodes:
+        prods = recipes_by_out.get(v)
+        if not prods:
+            model.Add(use[v] == 0)
+        else:
+            model.Add(sum(rec[r_idx] for r_idx in prods) == use[v])
+
+    # Sound dead-leaf pruning: non-target active nodes must be consumed by at least one active recipe
+    for v in non_start_nodes:
+        if v in target_set:
+            continue
+        cons = consumers_of.get(v)
+        if not cons:
+            model.Add(use[v] == 0)
+        else:
+            model.AddBoolOr([use[v].Not()] + [rec[r_idx] for r_idx in cons])
+
+    # Every active recipe requires its parent operands
+    for r_idx, a, b, _op, _out in stage_recipes:
+        rv = rec[r_idx]
+        if a >= n_s:
+            model.AddImplication(rv, use[a])
+        if b >= n_s and b != a:
+            model.AddImplication(rv, use[b])
+
+    total_used = sum(use[v] for v in non_start_nodes)
+    if initial_upper_obj is not None:
+        model.Add(total_used <= initial_upper_obj)
+
+    max_rank = (
+        max(1, initial_upper_obj)
+        if initial_upper_obj is not None
+        else max(1, best_len or 0, len(non_start_nodes))
+    )
+
+    rank: dict[int, cp_model.IntVar] = {}
+    switched_to_bigm = False
+
+    def _attach_bigm_ranks(add_rank_hints: bool) -> None:
+        nonlocal switched_to_bigm
+        if rank:
+            return
+        for v in non_start_nodes:
+            rank[v] = model.NewIntVar(1, max_rank, f"rk_{v}")
+        for r_idx, a, b, _op, out in stage_recipes:
+            rv = rec[r_idx]
+            if a >= n_s:
+                model.Add(rank[out] >= rank[a] + 1).OnlyEnforceIf(rv)
+            if b >= n_s and b != a:
+                model.Add(rank[out] >= rank[b] + 1).OnlyEnforceIf(rv)
+        if add_rank_hints and inc_node_set:
+            for v in non_start_nodes:
+                rk_h = inc_ranks_map.get(v, 1)
+                model.AddHint(rank[v], min(max_rank, max(1, int(rk_h))))
+        switched_to_bigm = True
+
+    if acyclicity_mode == "lazy":
+        # Pre-eliminate ALL 2-cycles compactly per unordered mutual node pair (u, v)
+        for (u, v), fwd_list in pair_recs.items():
+            if u < v:
+                rev_list = pair_recs.get((v, u))
+                if rev_list:
+                    model.Add(
+                        sum(rec[r] for r in fwd_list) + sum(rec[r] for r in rev_list) <= 1
+                    )
+    else:
+        _attach_bigm_ranks(add_rank_hints=False)
+
+    # Upgrade 1B: Exact Lexicographic Register-Friendly Objective
+    use_tiebreak = bool(reg_tiebreak and inc_rec_set)
+    if use_tiebreak:
+        w_big = max(10000, 4 * (max(1, best_len or 0, len(non_start_nodes)) + 16))
+        tie_terms = [
+            recipe_weights[r_idx] * rec[r_idx]
+            for r_idx, _a, _b, _op, _out in stage_recipes
+            if recipe_weights.get(r_idx, 0) > 0
+        ]
+        if tie_terms:
+            model.Minimize(w_big * total_used + sum(tie_terms))
+        else:
+            model.Minimize(total_used)
+    else:
+        model.Minimize(total_used)
+
+    # Incumbent warm-start hint (only when every incumbent recipe exists in this stage & fits bound)
+    hint_active = (
+        allow_inc_hint
+        and bool(inc_node_set)
+        and bool(inc_rec_set)
+        and all(r in rec for r in inc_rec_set)
+        and (initial_upper_obj is None or len(inc_node_set) <= initial_upper_obj)
+    )
+    if hint_active:
+        for v in non_start_nodes:
+            model.AddHint(use[v], 1 if v in inc_node_set else 0)
+            if rank:
+                rk_h = inc_ranks_map.get(v, 1)
+                model.AddHint(rank[v], min(max_rank, max(1, int(rk_h))))
+        for r_idx, _a, _b, _op, _out in stage_recipes:
+            model.AddHint(rec[r_idx], 1 if r_idx in inc_rec_set else 0)
+
+    cur_best_prog: Program | None = list(best_prog) if best_prog is not None else None
+    cur_best_len: int | None = best_len
+    cur_best_dag_len: int | None = None
+    cur_used_spill = False
+    cur_used_remat = False
+    cur_remat_clones = 0
+    cur_used_anchor = False
+    cur_anchor_values = list(anchor_values)
+    best_active_nodes: list[int] = []
+    best_active_rec_ids: list[int] = []
+    best_ranks_sol: dict[int, int] = {}
+
+    final_status = "UNKNOWN"
+    retries_used = 0
+    lazy_rounds = 0
+    lazy_cuts = 0
+    used_bigm_fallback = False
+    added_cycle_cuts: set[frozenset[int]] = set()
+    attempt = 0
+    stage_t0 = time.perf_counter()
+    stage_total_budget = max(0.05, deadline - stage_t0)
+
+    while attempt <= max_retries:
+        rem_time = deadline - time.perf_counter()
+        if rem_time <= 0.05:
+            if final_status == "UNKNOWN":
+                final_status = "TIMEOUT"
+            break
+
+        solver = cp_model.CpSolver()
+        solver.parameters.num_search_workers = max(1, int(cp_workers))
+        solver.parameters.max_time_in_seconds = rem_time
+        solver.parameters.random_seed = int(seed + attempt * 997 + lazy_rounds * 31)
+
+        if acyclicity_mode == "lazy" and not switched_to_bigm:
+            cb = _LazyCycleStopCallback(non_start_nodes, stage_recipes, use, rec, n_s)
+            status = solver.Solve(model, cb)
+            status_name = solver.StatusName(status)
+            final_status = status_name
+
+            if cb.stopped_on_cycle and cb.found_cycles:
+                lazy_rounds += 1
+                added_any = False
+                for cyc_r in cb.found_cycles:
+                    sig = frozenset(cyc_r)
+                    if sig not in added_cycle_cuts:
+                        added_cycle_cuts.add(sig)
+                        model.Add(sum(rec[r] for r in cyc_r) <= len(cyc_r) - 1)
+                        lazy_cuts += 1
+                        added_any = True
+                # Hybrid Exactness Guard: seamlessly switch to exact Big-M if many lazy rounds/cuts
+                # or if lazy cycling consumes >= 35% of the stage budget with >= 0.4s remaining
+                now = time.perf_counter()
+                rem_after = deadline - now
+                lazy_elapsed = now - stage_t0
+                if (
+                    lazy_rounds >= 16
+                    or lazy_cuts >= 80
+                    or not added_any
+                    or (lazy_rounds >= 4 and lazy_elapsed >= 0.35 * stage_total_budget)
+                ) and rem_after >= 0.4:
+                    _attach_bigm_ranks(add_rank_hints=hint_active)
+                    used_bigm_fallback = True
+                continue
+
+            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                break
+
+            if cb.last_acyclic is not None:
+                active_nodes, active_rec_by_node, active_rec_ids, ranks_sol = cb.last_acyclic
+                active_set = set(active_nodes)
+                dag_len = len(active_nodes)
+            else:
+                active_nodes = [v for v in non_start_nodes if solver.BooleanValue(use[v])]
+                active_set = set(active_nodes)
+                dag_len = len(active_nodes)
+                active_rec_by_node = {}
+                active_rec_ids = []
+                for r_idx, a, b, op, out in stage_recipes:
+                    if solver.BooleanValue(rec[r_idx]):
+                        active_rec_by_node[out] = (r_idx, a, b, op)
+                        active_rec_ids.append(r_idx)
+                cycles_recs, ranks_sol = _find_active_cycles_and_ranks(
+                    active_nodes, active_rec_by_node, n_s
+                )
+                if cycles_recs:
+                    lazy_rounds += 1
+                    for cyc_r in cycles_recs:
+                        sig = frozenset(cyc_r)
+                        if sig not in added_cycle_cuts:
+                            added_cycle_cuts.add(sig)
+                            model.Add(sum(rec[r] for r in cyc_r) <= len(cyc_r) - 1)
+                            lazy_cuts += 1
+                    rem_after = deadline - time.perf_counter()
+                    if (lazy_rounds >= 16 or lazy_cuts >= 80) and rem_after >= 0.4:
+                        _attach_bigm_ranks(add_rank_hints=hint_active)
+                        used_bigm_fallback = True
+                    continue
+        else:
+            status = solver.Solve(model)
+            status_name = solver.StatusName(status)
+            final_status = status_name
+
+            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+                break
+
+            active_nodes = [v for v in non_start_nodes if solver.BooleanValue(use[v])]
+            active_set = set(active_nodes)
+            dag_len = len(active_nodes)
+
+            active_rec_by_node = {}
+            active_rec_ids = []
+            for r_idx, a, b, op, out in stage_recipes:
+                if solver.BooleanValue(rec[r_idx]):
+                    active_rec_by_node[out] = (r_idx, a, b, op)
+                    active_rec_ids.append(r_idx)
+            ranks_sol = {v: int(solver.Value(rank[v])) for v in active_nodes}
+
+        # Acyclic DAG found! If warm-start feasible search did not beat current best_len, stop.
+        if strict_only and cur_best_len is not None and dag_len >= cur_best_len:
+            break
+
+        active_recipe_for_node = {
+            out: (a, b, op) for out, (_r_idx, a, b, op) in active_rec_by_node.items()
+        }
+        dag_nodes = _build_dag_nodes_from_cpsat(
+            puzzle,
+            nodes_vals,
+            n_s,
+            active_nodes,
+            active_recipe_for_node,
+            ranks_sol,
+        )
+        max_remat = 0
+        if allow_remat:
+            if cur_best_len is not None:
+                max_remat = max(0, min(4, cur_best_len - dag_len - 1))
+            else:
+                max_remat = 4
+        sched_res = eff_scheduler.schedule(
+            puzzle,
+            dag_nodes,
+            trials=trials,
+            seed=seed + attempt * 131,
+            max_remat_clones=max_remat,
+            anchor_values=cur_anchor_values if cur_anchor_values else None,
+        )
+
+        compiled_valid = False
+        compiled_len = 10**9
+        compiled_prog: Program = []
+        remat_clones = int(sched_res.get("remat_clones", 0))
+        if sched_res.get("valid"):
+            compiled_prog = sched_res["program"]
+            vr = verify_program(puzzle, compiled_prog)
+            if vr.valid:
+                compiled_valid = True
+                compiled_len = vr.instruction_count
+
+        if compiled_valid and (cur_best_len is None or compiled_len < cur_best_len):
+            cur_best_prog = compiled_prog
+            cur_best_len = compiled_len
+            cur_best_dag_len = dag_len
+            cur_used_spill = bool(sched_res.get("used_spill", False))
+            cur_used_remat = remat_clones > 0
+            cur_remat_clones = remat_clones
+            cur_used_anchor = bool(sched_res.get("used_anchor", False))
+            cur_anchor_values = _extract_anchor_values(puzzle, compiled_prog)
+            best_active_nodes = list(active_nodes)
+            best_active_rec_ids = list(active_rec_ids)
+            best_ranks_sol = dict(ranks_sol)
+
+            # Zero-spill, zero-remat solution matches CP-SAT objective -> done!
+            if compiled_len <= dag_len:
+                break
+
+            # Rematerialized or spilled but still improved over incumbent: forbid & seek shorter DAG
+            if attempt < max_retries:
+                retries_used += 1
+                attempt += 1
+                if inc_node_set and active_set == inc_node_set:
+                    model.AddBoolOr(
+                        [use[v].Not() for v in active_nodes]
+                        + [use[v] for v in non_start_nodes if v not in active_set]
+                    )
+                    model.ClearHints()
+                    hint_active = False
+                else:
+                    changed_recs = [r for r in active_rec_ids if r not in inc_rec_set]
+                    if changed_recs and len(changed_recs) <= 32:
+                        model.Add(sum(rec[r] for r in changed_recs) <= len(changed_recs) - 1)
+                    else:
+                        model.AddBoolOr(
+                            [use[v].Not() for v in active_nodes]
+                            + [use[v] for v in non_start_nodes if v not in active_set]
+                        )
+                model.Add(total_used <= cur_best_len - 1)
+                continue
+            break
+
+        # Candidate failed to compile to < cur_best_len -> add targeted retry cut
+        if attempt < max_retries:
+            retries_used += 1
+            attempt += 1
+            if inc_node_set and active_set == inc_node_set:
+                # Remat-collapsed incumbent trap: forbid exact incumbent node-set!
+                model.AddBoolOr(
+                    [use[v].Not() for v in active_nodes]
+                    + [use[v] for v in non_start_nodes if v not in active_set]
+                )
+                model.ClearHints()
+                hint_active = False
+                if strict_only and cur_best_len is not None:
+                    model.Add(total_used <= cur_best_len - 1)
+            else:
+                changed_recs = [r for r in active_rec_ids if r not in inc_rec_set]
+                if changed_recs and len(changed_recs) <= 32:
+                    model.Add(sum(rec[r] for r in changed_recs) <= len(changed_recs) - 1)
+                else:
+                    model.AddBoolOr(
+                        [use[v].Not() for v in active_nodes]
+                        + [use[v] for v in non_start_nodes if v not in active_set]
+                    )
+        else:
+            break
+
+    return {
+        "status": final_status,
+        "best_prog": cur_best_prog,
+        "best_len": cur_best_len,
+        "best_dag_len": cur_best_dag_len,
+        "used_spill": cur_used_spill,
+        "used_remat": cur_used_remat,
+        "remat_clones": cur_remat_clones,
+        "used_anchor": cur_used_anchor,
+        "anchor_values": cur_anchor_values,
+        "retries": retries_used,
+        "lazy_rounds": lazy_rounds,
+        "lazy_cuts": lazy_cuts,
+        "used_bigm_fallback": used_bigm_fallback,
+        "best_active_nodes": best_active_nodes,
+        "best_active_rec_ids": best_active_rec_ids,
+        "best_ranks_sol": best_ranks_sol,
+    }
+
+
 def solve_recipe_graph_cpsat(
     puzzle: Puzzle,
     graph: dict[str, Any],
     *,
     time_limit: float = 5.0,
     strict_only: bool = True,
-    max_retries: int = 2,
+    max_retries: int = 4,
     cp_workers: int = 4,
     seed: int = 42,
     trials: int = 128,
     allow_remat: bool = True,
+    acyclicity_mode: str = "lazy",
+    reg_tiebreak: bool = True,
     scheduler: DagSchedulerClient | None = None,
     binary_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Solve exact Minimum Acyclic Value-DAG over `graph` with OR-Tools CP-SAT + 48-reg compile."""
+    """Solve exact Minimum Acyclic Value-DAG over `graph` with Super CP-SAT v4 + 48-reg compile."""
+    if acyclicity_mode not in ("lazy", "bigm"):
+        raise ValueError(f"Invalid acyclicity_mode={acyclicity_mode!r}; expected 'lazy' or 'bigm'")
+
     t0 = time.perf_counter()
     deadline = t0 + max(0.05, float(time_limit))
 
@@ -606,6 +1306,12 @@ def solve_recipe_graph_cpsat(
         "used_spill": False,
         "used_remat": False,
         "remat_clones": 0,
+        "used_anchor": False,
+        "acyclicity_mode": acyclicity_mode,
+        "lazy_rounds": 0,
+        "lazy_cuts": 0,
+        "used_bigm_fallback": False,
+        "stage1_win": False,
         "num_nodes": n_nodes,
         "num_orig_recipes": stats_in.get("num_orig_recipes", 0),
         "num_cross_recipes": stats_in.get("num_cross_recipes", 0),
@@ -645,120 +1351,55 @@ def solve_recipe_graph_cpsat(
     raw_recipes = graph["recipes"]
     non_start_nodes = list(range(n_s, n_nodes))
 
-    # Build CP-SAT model
-    model = cp_model.CpModel()
-    use: dict[int, cp_model.IntVar] = {}
-    for v in non_start_nodes:
-        use[v] = model.NewBoolVar(f"u_{v}")
-
-    for t in target_non_start:
-        if t in use:
-            model.Add(use[t] == 1)
-
     valid_recipes: list[tuple[int, int, int, str, int]] = []  # (orig_idx, a, b, op, out)
-    recipes_by_out: dict[int, list[int]] = defaultdict(list)
-    consumers_of: dict[int, list[int]] = defaultdict(list)
-    rec: dict[int, cp_model.IntVar] = {}
-
     for r_idx, r_item in enumerate(raw_recipes):
         a, b, op, out = int(r_item[0]), int(r_item[1]), str(r_item[2]), int(r_item[3])
         if out < n_s or out >= n_nodes or a < 0 or a >= n_nodes or b < 0 or b >= n_nodes:
             continue
         if a == out or b == out:
             continue
-        rv = model.NewBoolVar(f"r_{r_idx}")
-        rec[r_idx] = rv
         valid_recipes.append((r_idx, a, b, op, out))
-        recipes_by_out[out].append(r_idx)
-        if a >= n_s:
-            consumers_of[a].append(r_idx)
-        if b >= n_s and b != a:
-            consumers_of[b].append(r_idx)
 
-    # Every active non-starting node MUST be produced by exactly one active recipe
-    for v in non_start_nodes:
-        prods = recipes_by_out.get(v)
-        if not prods:
-            model.Add(use[v] == 0)
-        else:
-            model.Add(sum(rec[r_idx] for r_idx in prods) == use[v])
-
-    # Sound dead-leaf pruning: non-target active nodes must be consumed by at least one active recipe
-    for v in non_start_nodes:
-        if v in target_set:
-            continue
-        cons = consumers_of.get(v)
-        if not cons:
-            model.Add(use[v] == 0)
-        else:
-            model.AddBoolOr([use[v].Not()] + [rec[r_idx] for r_idx in cons])
-
-    # Every active recipe requires its parent operands
-    for r_idx, a, b, _op, _out in valid_recipes:
-        rv = rec[r_idx]
-        if a >= n_s:
-            model.AddImplication(rv, use[a])
-        if b >= n_s and b != a:
-            model.AddImplication(rv, use[b])
-
-    # STRICT ACYCLICITY: integer topological rank[v] in [1 .. max_rank] (rank[s] = 0 for s in S).
-    # When an incumbent warm-start hint is provided, keep `total_used <= inc_len` so CP-SAT
-    # validates the incumbent at t=0 and immediately activates LNS/RINS neighborhood search
-    # around it (while Minimize(total_used) automatically tightens the internal bound to <= inc_len - 1).
     inc_node_ids = graph.get("incumbent_node_ids")
     inc_recipe_ids = graph.get("incumbent_recipe_ids")
-    inc_ranks = graph.get("incumbent_ranks")
+    inc_ranks_raw = graph.get("incumbent_ranks")
     has_inc_hint = inc_node_ids is not None and inc_recipe_ids is not None
+    inc_node_set = {int(v) for v in inc_node_ids} if has_inc_hint else set()
+    inc_rec_set = {int(r) for r in inc_recipe_ids} if has_inc_hint else set()
+    inc_ranks_map, base_weights = _compute_incumbent_ranks_and_weights(
+        valid_recipes,
+        n_s,
+        inc_node_set,
+        inc_rec_set,
+        inc_ranks_raw,
+    )
 
-    if strict_only and inc_len is not None:
-        upper_obj = inc_len if has_inc_hint else max(1, inc_len - 1)
-        max_rank = max(1, upper_obj)
-    elif inc_len is not None:
-        upper_obj = None
-        max_rank = max(1, inc_len, len(non_start_nodes))
-    else:
-        upper_obj = None
-        max_rank = max(1, len(non_start_nodes))
+    anchor_values = _extract_anchor_values(puzzle, inc_prog)
 
-    rank: dict[int, cp_model.IntVar] = {}
-    for v in non_start_nodes:
-        rank[v] = model.NewIntVar(1, max_rank, f"rk_{v}")
-
-    for r_idx, a, b, _op, out in valid_recipes:
-        rv = rec[r_idx]
-        if a >= n_s:
-            model.Add(rank[out] >= rank[a] + 1).OnlyEnforceIf(rv)
-        if b >= n_s and b != a:
-            model.Add(rank[out] >= rank[b] + 1).OnlyEnforceIf(rv)
-
-    total_used = sum(use[v] for v in non_start_nodes)
-    if upper_obj is not None:
-        model.Add(total_used <= upper_obj)
-    model.Minimize(total_used)
-
-    # Incumbent warm-start hint
-    if has_inc_hint:
-        inc_node_set = {int(v) for v in inc_node_ids}
-        inc_rec_set = {int(r) for r in inc_recipe_ids}
-        for v in non_start_nodes:
-            model.AddHint(use[v], 1 if v in inc_node_set else 0)
-            if inc_ranks is not None and v < len(inc_ranks) and inc_ranks[v] >= 1:
-                rk_hint = min(max_rank, max(1, int(inc_ranks[v])))
-            else:
-                rk_hint = 1
-            model.AddHint(rank[v], rk_hint)
-        for r_idx, _a, _b, _op, _out in valid_recipes:
-            model.AddHint(rec[r_idx], 1 if r_idx in inc_rec_set else 0)
-
-    # Solve with spill-safe multi-solution retry + automatic 1-op remat fallback
     best_prog: Program | None = list(inc_prog) if inc_prog is not None else None
     best_len: int | None = inc_len
     best_dag_len: int | None = None
     best_used_spill = False
     best_used_remat = False
     best_remat_clones = 0
+    best_used_anchor = False
     final_status = "UNKNOWN"
     retries_used = 0
+    lazy_rounds_total = 0
+    lazy_cuts_total = 0
+    used_bigm_fallback = False
+    stage1_win = False
+
+    def _compute_upper_obj(cur_len: int | None, cur_inc_nodes: set[int], use_hint: bool) -> int | None:
+        if not strict_only or cur_len is None:
+            return None
+        if use_hint and cur_inc_nodes:
+            # If incumbent already has remat duplicates (len(inc_nodes) < cur_len),
+            # tighten directly to cur_len - 1 while keeping the warm-start hint feasible!
+            if len(cur_inc_nodes) <= cur_len - 1:
+                return max(1, cur_len - 1)
+            return cur_len
+        return max(1, cur_len - 1)
 
     own_scheduler = scheduler is None
     eff_scheduler = (
@@ -769,107 +1410,147 @@ def solve_recipe_graph_cpsat(
     assert eff_scheduler is not None
 
     try:
-        for attempt in range(max_retries + 1):
-            rem_time = deadline - time.perf_counter()
-            if rem_time <= 0.05:
-                if final_status == "UNKNOWN":
-                    final_status = "TIMEOUT"
-                break
+        s2_inc_node_set = inc_node_set
+        s2_inc_rec_set = inc_rec_set
+        s2_inc_ranks_map = inc_ranks_map
+        s2_weights = base_weights
+        s2_allow_hint = has_inc_hint
 
-            solver = cp_model.CpSolver()
-            solver.parameters.num_search_workers = max(1, int(cp_workers))
-            solver.parameters.max_time_in_seconds = rem_time
-            solver.parameters.random_seed = int(seed + attempt * 997)
+        # Upgrade 1C: 2-Stage Fast Core Solve for large super-graphs (> 3000 recipes, >= 2.5s budget)
+        if len(valid_recipes) > 3000 and float(time_limit) >= 2.5 and has_inc_hint:
+            orig_bridge_cutoff = int(stats_in.get("num_orig_recipes", 0)) + int(
+                stats_in.get("num_bridge_recipes", 0)
+            )
+            stage1_recipes = [
+                item
+                for item in valid_recipes
+                if item[0] < orig_bridge_cutoff or base_weights.get(item[0], 1) <= 2
+            ]
+            if len(stage1_recipes) < len(valid_recipes):
+                stage1_budget = min(3.0, 0.30 * float(time_limit))
+                stage1_deadline = min(deadline, time.perf_counter() + stage1_budget)
+                s1_upper = _compute_upper_obj(best_len, inc_node_set, has_inc_hint)
+                s1 = _solve_cpsat_stage(
+                    puzzle,
+                    nodes_vals,
+                    n_s,
+                    non_start_nodes,
+                    target_non_start,
+                    target_set,
+                    stage1_recipes,
+                    inc_node_set=inc_node_set,
+                    inc_rec_set=inc_rec_set,
+                    inc_ranks_map=inc_ranks_map,
+                    recipe_weights=base_weights,
+                    best_prog=best_prog,
+                    best_len=best_len,
+                    anchor_values=anchor_values,
+                    deadline=stage1_deadline,
+                    strict_only=strict_only,
+                    max_retries=max_retries,
+                    cp_workers=cp_workers,
+                    seed=seed,
+                    trials=trials,
+                    allow_remat=allow_remat,
+                    acyclicity_mode=acyclicity_mode,
+                    reg_tiebreak=reg_tiebreak,
+                    eff_scheduler=eff_scheduler,
+                    initial_upper_obj=s1_upper,
+                    allow_inc_hint=has_inc_hint,
+                )
+                final_status = s1["status"]
+                retries_used += s1["retries"]
+                lazy_rounds_total += s1["lazy_rounds"]
+                lazy_cuts_total += s1["lazy_cuts"]
+                used_bigm_fallback = used_bigm_fallback or bool(s1["used_bigm_fallback"])
 
-            status = solver.Solve(model)
-            status_name = solver.StatusName(status)
-            final_status = status_name
+                if (
+                    s1["best_prog"] is not None
+                    and s1["best_len"] is not None
+                    and (best_len is None or s1["best_len"] < best_len)
+                ):
+                    stage1_win = True
+                    best_prog = s1["best_prog"]
+                    best_len = s1["best_len"]
+                    best_dag_len = s1["best_dag_len"]
+                    best_used_spill = bool(s1["used_spill"])
+                    best_used_remat = bool(s1["used_remat"])
+                    best_remat_clones = int(s1["remat_clones"])
+                    best_used_anchor = bool(s1["used_anchor"])
+                    anchor_values = list(s1["anchor_values"])
+                    if s1["best_active_nodes"] and s1["best_active_rec_ids"]:
+                        s2_inc_node_set = set(s1["best_active_nodes"])
+                        s2_inc_rec_set = set(s1["best_active_rec_ids"])
+                        s2_inc_ranks_map, s2_weights = _compute_incumbent_ranks_and_weights(
+                            valid_recipes,
+                            n_s,
+                            s2_inc_node_set,
+                            s2_inc_rec_set,
+                            s1["best_ranks_sol"],
+                        )
+                        s2_allow_hint = True
 
-            if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
-                break
+        # Stage 2 (or sole stage on smaller graphs): Full super-graph solve
+        rem_stage2 = deadline - time.perf_counter()
+        if rem_stage2 > 0.05 and not (strict_only and best_len is not None and best_len <= 1):
+            if stage1_win and strict_only and best_len is not None:
+                # Tighten Stage 2 strictly to <= best_len - 1 (unless reg_tiebreak keeps hint at best_len)
+                if len(s2_inc_node_set) <= best_len - 1:
+                    s2_upper: int | None = max(1, best_len - 1)
+                elif reg_tiebreak and s2_allow_hint:
+                    s2_upper = best_len
+                else:
+                    s2_upper = max(1, best_len - 1)
+                    s2_allow_hint = False
+            else:
+                s2_upper = _compute_upper_obj(best_len, s2_inc_node_set, s2_allow_hint)
 
-            active_nodes = [v for v in non_start_nodes if solver.BooleanValue(use[v])]
-            active_set = set(active_nodes)
-            dag_len = len(active_nodes)
-
-            # If warm-start feasible search did not beat current best_len, keep incumbent.
-            if strict_only and best_len is not None and dag_len >= best_len:
-                break
-
-            active_recipe_for_node: dict[int, tuple[int, int, str]] = {}
-            for r_idx, a, b, op, out in valid_recipes:
-                if solver.BooleanValue(rec[r_idx]):
-                    active_recipe_for_node[out] = (a, b, op)
-
-            ranks_sol = {v: int(solver.Value(rank[v])) for v in active_nodes}
-
-            # Compile Value-DAG to 48 registers (with automatic 1-op remat fallback if live >= 49!)
-            dag_nodes = _build_dag_nodes_from_cpsat(
+            s2 = _solve_cpsat_stage(
                 puzzle,
                 nodes_vals,
                 n_s,
-                active_nodes,
-                active_recipe_for_node,
-                ranks_sol,
-            )
-            max_remat = 0
-            if allow_remat:
-                if best_len is not None:
-                    max_remat = max(0, min(3, best_len - dag_len - 1))
-                else:
-                    max_remat = 3
-            sched_res = eff_scheduler.schedule(
-                puzzle,
-                dag_nodes,
+                non_start_nodes,
+                target_non_start,
+                target_set,
+                valid_recipes,
+                inc_node_set=s2_inc_node_set,
+                inc_rec_set=s2_inc_rec_set,
+                inc_ranks_map=s2_inc_ranks_map,
+                recipe_weights=s2_weights,
+                best_prog=best_prog,
+                best_len=best_len,
+                anchor_values=anchor_values,
+                deadline=deadline,
+                strict_only=strict_only,
+                max_retries=max_retries,
+                cp_workers=cp_workers,
+                seed=seed + (3571 if stage1_win else 0),
                 trials=trials,
-                seed=seed + attempt * 131,
-                max_remat_clones=max_remat,
+                allow_remat=allow_remat,
+                acyclicity_mode=acyclicity_mode,
+                reg_tiebreak=reg_tiebreak,
+                eff_scheduler=eff_scheduler,
+                initial_upper_obj=s2_upper,
+                allow_inc_hint=s2_allow_hint,
             )
+            final_status = s2["status"]
+            retries_used += s2["retries"]
+            lazy_rounds_total += s2["lazy_rounds"]
+            lazy_cuts_total += s2["lazy_cuts"]
+            used_bigm_fallback = used_bigm_fallback or bool(s2["used_bigm_fallback"])
 
-            compiled_valid = False
-            compiled_len = 10**9
-            compiled_prog: Program = []
-            remat_clones = int(sched_res.get("remat_clones", 0))
-            if sched_res.get("valid"):
-                compiled_prog = sched_res["program"]
-                vr = verify_program(puzzle, compiled_prog)
-                if vr.valid:
-                    compiled_valid = True
-                    compiled_len = vr.instruction_count
-
-            if compiled_valid and (best_len is None or compiled_len < best_len):
-                best_prog = compiled_prog
-                best_len = compiled_len
-                best_dag_len = dag_len
-                best_used_spill = bool(sched_res.get("used_spill", False))
-                best_used_remat = remat_clones > 0
-                best_remat_clones = remat_clones
-
-                # Zero-spill, zero-remat solution matches CP-SAT objective -> done!
-                if compiled_len <= dag_len:
-                    break
-
-                # Rematerialized or spilled but still improved over incumbent: try forbidding
-                # this exact node-set to see if an even shorter DAG exists within budget.
-                if attempt < max_retries:
-                    retries_used += 1
-                    model.AddBoolOr(
-                        [use[v].Not() for v in active_nodes]
-                        + [use[v] for v in non_start_nodes if v not in active_set]
-                    )
-                    model.Add(total_used <= best_len - 1)
-                    continue
-                break
-
-            # Candidate spilled to >= best_len or failed compilation -> forbid exact node-set & retry
-            if attempt < max_retries:
-                retries_used += 1
-                model.AddBoolOr(
-                    [use[v].Not() for v in active_nodes]
-                    + [use[v] for v in non_start_nodes if v not in active_set]
-                )
-            else:
-                break
+            if (
+                s2["best_prog"] is not None
+                and s2["best_len"] is not None
+                and (best_len is None or s2["best_len"] < best_len)
+            ):
+                best_prog = s2["best_prog"]
+                best_len = s2["best_len"]
+                best_dag_len = s2["best_dag_len"]
+                best_used_spill = bool(s2["used_spill"])
+                best_used_remat = bool(s2["used_remat"])
+                best_remat_clones = int(s2["remat_clones"])
+                best_used_anchor = bool(s2["used_anchor"])
     finally:
         if own_scheduler:
             eff_scheduler.close()
@@ -887,6 +1568,8 @@ def solve_recipe_graph_cpsat(
             best_used_spill = False
             best_used_remat = False
             best_remat_clones = 0
+            best_used_anchor = False
+            stage1_win = False
         else:
             best_len = vr_final.instruction_count
     else:
@@ -906,6 +1589,12 @@ def solve_recipe_graph_cpsat(
             "used_spill": best_used_spill,
             "used_remat": best_used_remat,
             "remat_clones": best_remat_clones,
+            "used_anchor": best_used_anchor,
+            "acyclicity_mode": acyclicity_mode,
+            "lazy_rounds": lazy_rounds_total,
+            "lazy_cuts": lazy_cuts_total,
+            "used_bigm_fallback": used_bigm_fallback,
+            "stage1_win": stage1_win,
             "elapsed_sec": round(time.perf_counter() - t0, 4),
             "program": best_prog,
         }
@@ -945,6 +1634,8 @@ def _solve_puzzle_two_pass(
     seed: int,
     trials: int,
     allow_remat: bool,
+    acyclicity_mode: str,
+    reg_tiebreak: bool,
     max_nodes: int,
     max_recipes: int,
     max_programs: int,
@@ -967,6 +1658,8 @@ def _solve_puzzle_two_pass(
         seed=seed,
         trials=trials,
         allow_remat=allow_remat,
+        acyclicity_mode=acyclicity_mode,
+        reg_tiebreak=reg_tiebreak,
         scheduler=scheduler,
         binary_path=binary_path,
     )
@@ -1025,9 +1718,13 @@ def _solve_puzzle_two_pass(
         seed=seed + 7919,
         trials=trials,
         allow_remat=allow_remat,
+        acyclicity_mode=acyclicity_mode,
+        reg_tiebreak=reg_tiebreak,
         scheduler=scheduler,
         binary_path=binary_path,
     )
+    res["lazy_rounds"] = int(res.get("lazy_rounds", 0)) + int(res2.get("lazy_rounds", 0))
+    res["lazy_cuts"] = int(res.get("lazy_cuts", 0)) + int(res2.get("lazy_cuts", 0))
     if res2.get("improved") and res2.get("new_len") is not None and res2["new_len"] < pass1_len:
         vr2 = verify_program(puzzle, res2["program"])
         if vr2.valid and vr2.instruction_count < pass1_len:
@@ -1039,6 +1736,8 @@ def _solve_puzzle_two_pass(
             res["used_spill"] = bool(res2.get("used_spill", False))
             res["used_remat"] = bool(res.get("used_remat", False) or res2.get("used_remat", False))
             res["remat_clones"] = int(res2.get("remat_clones", 0))
+            res["used_anchor"] = bool(res.get("used_anchor", False) or res2.get("used_anchor", False))
+            res["stage1_win"] = bool(res.get("stage1_win", False) or res2.get("stage1_win", False))
             res["pass2_improved"] = True
             res["pass2_saved"] = pass1_len - p2_len
             res["elapsed_sec"] = round(time.perf_counter() - t_start, 4)
@@ -1058,6 +1757,8 @@ def _worker_solve_one(task: tuple[Any, ...]) -> dict[str, Any]:
         seed,
         trials,
         allow_remat,
+        acyclicity_mode,
+        reg_tiebreak,
         max_nodes,
         max_recipes,
         max_programs,
@@ -1098,6 +1799,8 @@ def _worker_solve_one(task: tuple[Any, ...]) -> dict[str, Any]:
         seed=seed,
         trials=trials,
         allow_remat=allow_remat,
+        acyclicity_mode=acyclicity_mode,
+        reg_tiebreak=reg_tiebreak,
         max_nodes=max_nodes,
         max_recipes=max_recipes,
         max_programs=max_programs,
@@ -1118,17 +1821,19 @@ def recombine_puzzles(
     cp_workers: int | None = None,
     max_nodes: int = 1800,
     max_recipes: int = 9500,
-    max_programs: int = 24,
+    max_programs: int = 32,
     max_cross_per_node: int = 16,
     strict_only: bool = True,
-    max_retries: int = 2,
+    max_retries: int = 4,
     seed: int = 42,
     trials: int = 128,
     allow_remat: bool = True,
     enable_pass2: bool = True,
+    acyclicity_mode: str = "lazy",
+    reg_tiebreak: bool = True,
     binary_path: str | Path | None = None,
 ) -> tuple[list[Program], list[dict[str, Any]]]:
-    """Run full augment -> CP-SAT (with Pass-2 refinement on wins) -> schedule -> verify pipeline."""
+    """Run full augment -> Super CP-SAT v4 (with Pass-2 refinement on wins) -> schedule -> verify pipeline."""
     if not puzzles:
         return [], []
     bin_path = _resolve_binary(binary_path)
@@ -1186,6 +1891,8 @@ def recombine_puzzles(
                     seed=seed + idx,
                     trials=trials,
                     allow_remat=allow_remat,
+                    acyclicity_mode=acyclicity_mode,
+                    reg_tiebreak=reg_tiebreak,
                     max_nodes=max_nodes,
                     max_recipes=max_recipes,
                     max_programs=max_programs,
@@ -1217,6 +1924,8 @@ def recombine_puzzles(
                     seed + idx,
                     trials,
                     allow_remat,
+                    acyclicity_mode,
+                    reg_tiebreak,
                     max_nodes,
                     max_recipes,
                     max_programs,
@@ -1589,14 +2298,26 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-programs",
         type=int,
-        default=24,
-        help="Max diverse input programs selected per puzzle in augment mode (default: 24).",
+        default=32,
+        help="Max diverse input programs selected per puzzle in augment mode (default: 32).",
     )
     parser.add_argument(
         "--max-cross-per-node",
         type=int,
         default=16,
         help="Max newly discovered cross-recipes kept per output node (default: 16).",
+    )
+    parser.add_argument(
+        "--acyclicity-mode",
+        choices=("lazy", "bigm"),
+        default="lazy",
+        help="Acyclicity encoding: pure-Boolean 2-cycle+lazy shortest-cycle cuts ('lazy', default) or Big-M rank ('bigm').",
+    )
+    parser.add_argument(
+        "--reg-tiebreak",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Enable exact lexicographic register-friendly recipe tie-break objective (default: True; use --no-reg-tiebreak to disable).",
     )
     parser.add_argument(
         "--strict-only",
@@ -1619,8 +2340,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--max-retries",
         type=int,
-        default=2,
-        help="Max no-good-cut retries if a shorter DAG spills to >= best_len (default: 2).",
+        default=4,
+        help="Max targeted no-good-cut retries if a shorter DAG spills to >= best_len (default: 4).",
     )
     parser.add_argument(
         "--trials",
@@ -1822,6 +2543,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         trials=args.trials,
         allow_remat=args.remat,
         enable_pass2=args.pass2,
+        acyclicity_mode=args.acyclicity_mode,
+        reg_tiebreak=args.reg_tiebreak,
         binary_path=args.binary,
     )
     elapsed_sec = time.perf_counter() - t0
@@ -1834,6 +2557,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     remat_compiled_wins = 0
     archive_basin_wins = 0
     pass2_wins = 0
+    stage1_wins = 0
+    anchor_sched_wins = 0
+    lazy_rounds_total = 0
+    lazy_cuts_total = 0
 
     for puzzle, new_prog, diag in zip(selected, recombined_progs, diags):
         inc_len = incumbent_counts[puzzle.id]
@@ -1841,6 +2568,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         cand_str = serialize_program(new_prog)
         vr = verify_program(puzzle, cand_str)
         used_archive_basin = False
+        lazy_rounds_total += int(diag.get("lazy_rounds", 0))
+        lazy_cuts_total += int(diag.get("lazy_cuts", 0))
         if vr.valid and vr.instruction_count < inc_len:
             out_serialized[puzzle.id] = cand_str
             new_len = vr.instruction_count
@@ -1849,6 +2578,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 remat_compiled_wins += 1
             if diag.get("pass2_improved"):
                 pass2_wins += 1
+            if diag.get("stage1_win"):
+                stage1_wins += 1
+            if diag.get("used_anchor"):
+                anchor_sched_wins += 1
             arch_only = archive_only_vals_by_id.get(puzzle.id)
             if arch_only:
                 win_vals = _simulate_program_values(puzzle, new_prog)
@@ -1876,6 +2609,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             "used_spill": diag["used_spill"],
             "used_remat": diag.get("used_remat", False),
             "remat_clones": diag.get("remat_clones", 0),
+            "used_anchor": bool(diag.get("used_anchor", False)),
+            "acyclicity_mode": diag.get("acyclicity_mode", args.acyclicity_mode),
+            "lazy_rounds": int(diag.get("lazy_rounds", 0)),
+            "lazy_cuts": int(diag.get("lazy_cuts", 0)),
+            "used_bigm_fallback": bool(diag.get("used_bigm_fallback", False)),
+            "stage1_win": bool(diag.get("stage1_win", False)),
             "pass2_improved": bool(diag.get("pass2_improved", False)),
             "pass2_saved": int(diag.get("pass2_saved", 0)),
             "used_archive_basin": used_archive_basin,
@@ -1960,7 +2699,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         "saved_vs_incumbent": saved_vs_incumbent,
         "improved_count": len(vs_primary_improved),
         "cpsat_improved_count": len(cpsat_improved),
+        "acyclicity_mode": args.acyclicity_mode,
+        "lazy_rounds_total": lazy_rounds_total,
+        "lazy_cuts_total": lazy_cuts_total,
+        "stage1_wins": stage1_wins,
         "remat_compiled_wins": remat_compiled_wins,
+        "anchor_sched_wins": anchor_sched_wins,
         "archive_basin_wins": archive_basin_wins,
         "pass2_wins": pass2_wins,
         "mean_instructions": round(statistics.mean(final_counts), 2) if final_counts else 0.0,
@@ -1979,6 +2723,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "max_recipes": args.max_recipes,
             "max_programs": args.max_programs,
             "max_cross_per_node": args.max_cross_per_node,
+            "acyclicity_mode": args.acyclicity_mode,
+            "reg_tiebreak": args.reg_tiebreak,
             "strict_only": args.strict_only,
             "remat": args.remat,
             "pass2": args.pass2,
@@ -2038,7 +2784,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     print(
         f"Archive basins loaded: {total_archive_basins_loaded} ({len(basin_archive_paths)} file(s)) | "
-        f"archive_basin_wins={archive_basin_wins} | pass2_wins={pass2_wins} | remat_compiled_wins={remat_compiled_wins}"
+        f"archive_basin_wins={archive_basin_wins} | pass2_wins={pass2_wins} | "
+        f"remat_compiled_wins={remat_compiled_wins} | anchor_sched_wins={anchor_sched_wins} | "
+        f"stage1_wins={stage1_wins} | mode={args.acyclicity_mode} "
+        f"(lazy_rounds={lazy_rounds_total}, lazy_cuts={lazy_cuts_total})"
     )
     print(
         f"Max ops: {report.max_instructions} | Max bytes: {report.max_bytes:,} | Out: {out_csv}"

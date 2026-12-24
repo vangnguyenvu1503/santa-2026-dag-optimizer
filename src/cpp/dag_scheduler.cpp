@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -620,6 +621,7 @@ struct ScheduleResult {
     int peak_live = 0;
     bool used_spill = false;
     bool used_fast_path = false;
+    bool used_anchor = false;
     int remat_clones = 0;
 };
 
@@ -627,6 +629,8 @@ struct Stage2Diag {
     int best_peak = INF_INT;
     std::vector<int> best_order;
     std::vector<int> second_best_order;
+    int anchor_best_peak = INF_INT;
+    std::vector<int> anchor_best_order;
 };
 
 static int simulate_dag_order_no_spill(const Puzzle& p, const std::vector<DagNode>& dag,
@@ -866,7 +870,8 @@ static bool fast_greedy_schedule_no_spill(const Puzzle& p, const std::vector<Dag
 
 static ScheduleResult schedule_pruned_dag_stage2(const Puzzle& p, const std::vector<DagNode>& dag,
                                                  u64 rng_seed, int max_trials, bool allow_spill,
-                                                 Stage2Diag* diag_out = nullptr) {
+                                                 Stage2Diag* diag_out = nullptr,
+                                                 const std::vector<i64>& anchor_values = {}) {
     ScheduleResult out;
     if (dag.empty()) return out;
 
@@ -1167,13 +1172,19 @@ static ScheduleResult schedule_pruned_dag_stage2(const Puzzle& p, const std::vec
     int best_peak = INF_INT;
     std::vector<int> best_order;
     std::vector<int> second_best_order;
+    int anchor_best_peak = INF_INT;
+    std::vector<int> anchor_best_order;
     std::vector<int> pull_order;
     std::vector<int> dfs_heavy_order;
     std::vector<Instr> cand_prog;
 
-    auto try_order = [&](const std::vector<int>& ord) -> bool {
+    auto try_order = [&](const std::vector<int>& ord, bool is_anchor = false) -> bool {
         if (static_cast<int>(ord.size()) != N - n_sv) return false;
         int pk = simulate_order_no_spill(ord, cand_prog);
+        if (is_anchor && pk < anchor_best_peak) {
+            anchor_best_peak = pk;
+            anchor_best_order = ord;
+        }
         if (pk < best_peak) {
             if (!best_order.empty()) second_best_order = best_order;
             best_peak = pk;
@@ -1187,6 +1198,7 @@ static ScheduleResult schedule_pruned_dag_stage2(const Puzzle& p, const std::vec
             out.peak_live = pk;
             out.used_spill = false;
             out.used_fast_path = false;
+            out.used_anchor = is_anchor;
             return true;
         }
         return false;
@@ -1206,6 +1218,136 @@ static ScheduleResult schedule_pruned_dag_stage2(const Puzzle& p, const std::vec
         if (try_order(chrono_ord)) return out;
     }
     if (try_order(build_greedy_order(0, rng, 0.0))) return out;
+
+    // Upgrade 2A: Incumbent-Anchored Schedule Trials (4 deterministic trials BEFORE random trials)
+    if (!anchor_values.empty()) {
+        std::unordered_map<uint64_t, int> val_to_apos;
+        val_to_apos.reserve(anchor_values.size() * 2 + 16);
+        for (size_t idx = 0; idx < anchor_values.size(); ++idx) {
+            uint64_t av = static_cast<uint64_t>(anchor_values[idx]);
+            if (val_to_apos.find(av) == val_to_apos.end()) {
+                val_to_apos[av] = static_cast<int>(idx);
+            }
+        }
+        std::vector<int> anchor_pos(N, INF_INT);
+        int matched_anchors = 0;
+        for (int u = n_sv; u < N; ++u) {
+            auto it = val_to_apos.find(dag[u].val);
+            if (it != val_to_apos.end()) {
+                anchor_pos[u] = it->second;
+                ++matched_anchors;
+            }
+        }
+        if (matched_anchors > 0) {
+            // Propagate minimum downstream anchor_pos to brand-new spliced ancestors
+            for (int u = N - 1; u >= n_sv; --u) {
+                if (anchor_pos[u] == INF_INT) {
+                    int min_c = INF_INT;
+                    for (int c : consumers[u]) {
+                        if (anchor_pos[c] < min_c) min_c = anchor_pos[c];
+                    }
+                    if (min_c < INF_INT) anchor_pos[u] = min_c;
+                }
+            }
+
+            auto build_anchor_order = [&](int amode) -> std::vector<int> {
+                std::vector<int> indeg(N, 0);
+                std::vector<int> rem_c = init_rem_consumers;
+                std::vector<int> ready;
+                ready.reserve(N);
+
+                int live = 0;
+                for (int i = 0; i < n_sv; ++i) {
+                    if (rem_c[i] > 0) ++live;
+                }
+                for (int u = n_sv; u < N; ++u) {
+                    indeg[u] = (dag[u].p1 >= n_sv ? 1 : 0) +
+                               ((dag[u].p2 != dag[u].p1 && dag[u].p2 >= n_sv) ? 1 : 0);
+                    if (indeg[u] == 0) ready.push_back(u);
+                }
+
+                std::vector<int> order;
+                order.reserve(N - n_sv);
+
+                while (!ready.empty()) {
+                    int best_pos = 0;
+                    double best_key = 1e30;
+
+                    for (size_t idx = 0; idx < ready.size(); ++idx) {
+                        int u = ready[idx];
+                        int p1 = dag[u].p1;
+                        int p2 = dag[u].p2;
+                        int freed = (rem_c[p1] == 1 ? 1 : 0) + ((p2 != p1 && rem_c[p2] == 1) ? 1 : 0);
+                        int stays = (rem_c[u] > 0 ? 1 : 0);
+                        int delta = stays - freed;
+                        int peak_u = live + (freed == 0 ? 1 : 0);
+                        double ap_val = static_cast<double>(
+                            anchor_pos[u] == INF_INT ? 1000000 : anchor_pos[u]);
+
+                        double key = 0.0;
+                        if (amode == 0) {
+                            // Trial 1: Pure anchor_pos tie-broken by min live delta
+                            key = ap_val * 100.0 + static_cast<double>(delta) * 10.0 +
+                                  (rem_c[u] == 0 ? -1.0 : 0.0);
+                        } else if (amode == 1) {
+                            // Trial 2: Live-safe hybrid (freed >= 2, or freed == 1 when live >= R - 3)
+                            if (peak_u > R) key += 1e8 * static_cast<double>(peak_u - R);
+                            if (freed >= 2) {
+                                key += -2e7 + static_cast<double>(delta) * 1000.0 + ap_val;
+                            } else if (freed == 1 && live >= R - 3) {
+                                key += -1e7 + static_cast<double>(delta) * 1000.0 + ap_val;
+                            } else {
+                                key += ap_val * 100.0 + static_cast<double>(delta) * 10.0;
+                            }
+                        } else if (amode == 2) {
+                            // Trial 3: Peak-aware anchor (prefer completing active cone rem_c == 1)
+                            if (peak_u > R) key += 1e8 * static_cast<double>(peak_u - R);
+                            double pressure = (live >= R - 5) ? 45.0 : 10.0;
+                            double cone_bonus = static_cast<double>(freed) * 14.0 +
+                                                (rem_c[u] == 0 ? 8.0 : 0.0);
+                            key += ap_val * 4.0 + static_cast<double>(delta) * pressure - cone_bonus;
+                        } else {
+                            // Trial 4: Anchor + Ershov tie-break
+                            if (peak_u > R) key += 1e8 * static_cast<double>(peak_u - R);
+                            key += ap_val * 10.0 + static_cast<double>(delta) * 18.0 -
+                                   static_cast<double>(ershov[u]) * 3.0 +
+                                   static_cast<double>(rem_c[u]) * 0.5;
+                        }
+
+                        if (key < best_key) {
+                            best_key = key;
+                            best_pos = static_cast<int>(idx);
+                        }
+                    }
+
+                    int u = ready[best_pos];
+                    ready[best_pos] = ready.back();
+                    ready.pop_back();
+                    order.push_back(u);
+
+                    int p1 = dag[u].p1;
+                    int p2 = dag[u].p2;
+                    int freed = 0;
+                    --rem_c[p1];
+                    if (rem_c[p1] == 0) ++freed;
+                    if (p2 != p1) {
+                        --rem_c[p2];
+                        if (rem_c[p2] == 0) ++freed;
+                    }
+                    live = live - freed + (rem_c[u] > 0 ? 1 : 0);
+
+                    for (int v : consumers[u]) {
+                        if (--indeg[v] == 0) ready.push_back(v);
+                    }
+                }
+                return order;
+            };
+
+            for (int amode = 0; amode < 4; ++amode) {
+                if (try_order(build_anchor_order(amode), true)) return out;
+            }
+        }
+    }
 
     for (int trial = 0; trial < max_trials; ++trial) {
         double noise = 0.15 + 0.14 * static_cast<double>(trial % 12);
@@ -1326,10 +1468,262 @@ static ScheduleResult schedule_pruned_dag_stage2(const Puzzle& p, const std::vec
         }
     }
 
+    // Upgrade 2B — Stage 2.6: Bottleneck-Window Local Search (when R < best_peak <= R + 6, <= 8 ms)
+    if (best_peak > R && best_peak <= R + 6 && !best_order.empty()) {
+        const auto ls_start = std::chrono::steady_clock::now();
+        const int M = static_cast<int>(best_order.size());
+
+        struct LsEval {
+            int peak = INF_INT;
+            int peak_cnt = INF_INT;
+            int excess_sum = INF_INT;
+            int pk_lo = -1, pk_hi = -1;
+            int ov_lo = -1, ov_hi = -1;
+        };
+
+        auto eval_ls_order = [&](const std::vector<int>& ord, std::vector<int>& lv_buf) -> LsEval {
+            LsEval ev;
+            lv_buf.assign(M, 0);
+            std::vector<int> rc = init_rem_consumers;
+            int lv = 0;
+            for (int i = 0; i < n_sv; ++i) if (rc[i] > 0) ++lv;
+            int pk = lv, pk_c = 0, ex = 0;
+            for (int t = 0; t < M; ++t) {
+                int u = ord[t], p1 = dag[u].p1, p2 = dag[u].p2, fr = 0;
+                if (--rc[p1] == 0) ++fr;
+                if (p2 != p1 && --rc[p2] == 0) ++fr;
+                int pkt = lv + (fr == 0 ? 1 : 0);
+                lv_buf[t] = pkt;
+                if (pkt > pk) { pk = pkt; pk_c = 1; }
+                else if (pkt == pk) ++pk_c;
+                if (pkt > R) {
+                    ex += (pkt - R);
+                    if (ev.ov_lo < 0) ev.ov_lo = t;
+                    ev.ov_hi = t;
+                }
+                lv = lv - fr + (init_rem_consumers[u] > 0 ? 1 : 0);
+            }
+            ev.peak = pk;
+            ev.peak_cnt = pk_c;
+            ev.excess_sum = ex;
+            for (int t = 0; t < M; ++t) {
+                if (lv_buf[t] == pk) {
+                    ev.pk_lo = t;
+                    ev.pk_hi = t;
+                    while (ev.pk_hi + 1 < M && lv_buf[ev.pk_hi + 1] == pk) ++ev.pk_hi;
+                    break;
+                }
+            }
+            return ev;
+        };
+
+        auto is_better_ls = [](const LsEval& a, const LsEval& b) -> bool {
+            if (a.peak != b.peak) return a.peak < b.peak;
+            if (a.peak_cnt != b.peak_cnt) return a.peak_cnt < b.peak_cnt;
+            return a.excess_sum < b.excess_sum;
+        };
+
+        // Try up to 2 seed orders: best_order, plus anchor_best_order if distinct & close to R
+        std::vector<std::pair<std::vector<int>, bool>> ls_seeds;
+        ls_seeds.push_back({best_order, false});
+        if (!anchor_best_order.empty() && anchor_best_order != best_order &&
+            anchor_best_peak <= R + 6) {
+            ls_seeds.push_back({anchor_best_order, true});
+        }
+
+        std::vector<int> pos_of(N, -1);
+        std::vector<int> lv_cur;
+        std::vector<int> lv_tmp;
+        std::vector<uint8_t> in_blk(N, 0);
+        std::vector<int> blk_nodes;
+        blk_nodes.reserve(8);
+        std::vector<int> trial_ord;
+        trial_ord.reserve(M);
+
+        for (auto& seed_pair : ls_seeds) {
+            std::vector<int> cur_ord = seed_pair.first;
+            bool seed_is_anchor = seed_pair.second;
+            LsEval cur_ev = eval_ls_order(cur_ord, lv_cur);
+
+            for (int ls_iter = 0; ls_iter < 180 && cur_ev.peak > R && cur_ev.pk_lo >= 0; ++ls_iter) {
+                auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    std::chrono::steady_clock::now() - ls_start).count();
+                if (elapsed_us >= 8000) break;  // Hard deterministic 8 ms cap
+
+                for (int t = 0; t < M; ++t) pos_of[cur_ord[t]] = t;
+
+                LsEval best_cand_ev = cur_ev;
+                std::vector<int> best_cand_ord;
+                int evals_done = 0;
+                const int MAX_EVALS_PER_ITER = 48;
+
+                // Evaluate moving a small topologically-closed block B to dest_t (pull before w_lo)
+                auto try_pull_block = [&](int target_u, int dest_t) {
+                    if (evals_done >= MAX_EVALS_PER_ITER) return;
+                    int pu = pos_of[target_u];
+                    if (dest_t < 0 || dest_t >= pu) return;
+                    blk_nodes.clear();
+                    int stk[16];
+                    int top = 0;
+                    stk[top++] = target_u;
+                    bool ok = true;
+                    while (top > 0) {
+                        int x = stk[--top];
+                        if (x < n_sv || pos_of[x] < dest_t || in_blk[x]) continue;
+                        if (blk_nodes.size() >= 4) { ok = false; break; }
+                        in_blk[x] = 1;
+                        blk_nodes.push_back(x);
+                        int p1 = dag[x].p1, p2 = dag[x].p2;
+                        if (p1 >= n_sv && pos_of[p1] >= dest_t && top < 16) stk[top++] = p1;
+                        if (p2 != p1 && p2 >= n_sv && pos_of[p2] >= dest_t && top < 16) stk[top++] = p2;
+                    }
+                    if (ok && !blk_nodes.empty()) {
+                        std::sort(blk_nodes.begin(), blk_nodes.end(),
+                                  [&](int a, int b) { return pos_of[a] < pos_of[b]; });
+                        trial_ord.clear();
+                        for (int t = 0; t < dest_t; ++t) trial_ord.push_back(cur_ord[t]);
+                        for (int x : blk_nodes) trial_ord.push_back(x);
+                        for (int t = dest_t; t < M; ++t) {
+                            if (!in_blk[cur_ord[t]]) trial_ord.push_back(cur_ord[t]);
+                        }
+                        ++evals_done;
+                        LsEval tev = eval_ls_order(trial_ord, lv_tmp);
+                        if (is_better_ls(tev, best_cand_ev)) {
+                            best_cand_ev = tev;
+                            best_cand_ord = trial_ord;
+                        }
+                    }
+                    for (int x : blk_nodes) in_blk[x] = 0;
+                };
+
+                // Evaluate delaying a small topologically-closed block D to after dest_t (delay after w_hi)
+                auto try_delay_block = [&](int source_u, int dest_t) {
+                    if (evals_done >= MAX_EVALS_PER_ITER) return;
+                    int pu = pos_of[source_u];
+                    if (pu < 0 || dest_t <= pu || dest_t >= M) return;
+                    blk_nodes.clear();
+                    int stk[16];
+                    int top = 0;
+                    stk[top++] = source_u;
+                    bool ok = true;
+                    while (top > 0) {
+                        int x = stk[--top];
+                        if (pos_of[x] > dest_t || in_blk[x]) continue;
+                        if (blk_nodes.size() >= 4) { ok = false; break; }
+                        in_blk[x] = 1;
+                        blk_nodes.push_back(x);
+                        for (int c : consumers[x]) {
+                            if (pos_of[c] <= dest_t && !in_blk[c]) {
+                                if (top < 16) stk[top++] = c;
+                                else { ok = false; break; }
+                            }
+                        }
+                        if (!ok) break;
+                    }
+                    if (ok && !blk_nodes.empty()) {
+                        std::sort(blk_nodes.begin(), blk_nodes.end(),
+                                  [&](int a, int b) { return pos_of[a] < pos_of[b]; });
+                        trial_ord.clear();
+                        for (int t = 0; t <= dest_t; ++t) {
+                            if (!in_blk[cur_ord[t]]) trial_ord.push_back(cur_ord[t]);
+                        }
+                        for (int x : blk_nodes) trial_ord.push_back(x);
+                        for (int t = dest_t + 1; t < M; ++t) trial_ord.push_back(cur_ord[t]);
+                        ++evals_done;
+                        LsEval tev = eval_ls_order(trial_ord, lv_tmp);
+                        if (is_better_ls(tev, best_cand_ev)) {
+                            best_cand_ev = tev;
+                            best_cand_ord = trial_ord;
+                        }
+                    }
+                    for (int x : blk_nodes) in_blk[x] = 0;
+                };
+
+                // Test bottleneck windows: primary peak window [pk_lo, pk_hi] and overflow window [ov_lo, ov_hi]
+                std::array<std::pair<int, int>, 2> win_list = {{
+                    {cur_ev.pk_lo, cur_ev.pk_hi},
+                    {cur_ev.ov_lo, cur_ev.ov_hi}
+                }};
+                int n_win = (cur_ev.ov_lo >= 0 &&
+                             (cur_ev.ov_lo != cur_ev.pk_lo || cur_ev.ov_hi != cur_ev.pk_hi)) ? 2 : 1;
+
+                for (int wi = 0; wi < n_win && evals_done < MAX_EVALS_PER_ITER; ++wi) {
+                    int w_lo = win_list[wi].first;
+                    int w_hi = win_list[wi].second;
+                    if (w_lo < 0) continue;
+
+                    // 1. Pull last consumer (plus <=3-node ancestor cone) of spanning nodes before w_lo
+                    for (int t = 0; t < w_lo && evals_done < MAX_EVALS_PER_ITER; ++t) {
+                        int u = cur_ord[t];
+                        if (consumers[u].empty()) continue;
+                        int last_c = -1, last_ct = -1;
+                        int late_cnt = 0;
+                        for (int c : consumers[u]) {
+                            int pc = pos_of[c];
+                            if (pc >= w_lo) ++late_cnt;
+                            if (pc > last_ct) { last_ct = pc; last_c = c; }
+                        }
+                        if (late_cnt == 1 && last_c >= 0 && last_ct >= w_lo) {
+                            try_pull_block(last_c, w_lo);
+                        }
+                    }
+
+                    // 2. Delay opener nodes born before w_lo (plus <=3-node descendant cone) to after w_hi
+                    for (int t = w_lo - 1; t >= 0 && evals_done < MAX_EVALS_PER_ITER; --t) {
+                        int u = cur_ord[t];
+                        if (consumers[u].empty()) continue;
+                        int last_ct = -1;
+                        for (int c : consumers[u]) last_ct = std::max(last_ct, pos_of[c]);
+                        if (last_ct > w_hi) {
+                            int dest = std::min(M - 1, w_hi);
+                            try_delay_block(u, dest);
+                        }
+                    }
+
+                    // 3. Reorder inside [w_lo, w_hi]: pull freeing nodes to w_lo
+                    for (int t = w_lo + 1; t <= w_hi && evals_done < MAX_EVALS_PER_ITER; ++t) {
+                        int u = cur_ord[t];
+                        int p1 = dag[u].p1, p2 = dag[u].p2;
+                        int earliest = 0;
+                        if (p1 >= n_sv) earliest = std::max(earliest, pos_of[p1] + 1);
+                        if (p2 >= n_sv) earliest = std::max(earliest, pos_of[p2] + 1);
+                        if (earliest <= w_lo) {
+                            try_pull_block(u, w_lo);
+                        }
+                    }
+                }
+
+                if (best_cand_ord.empty()) break;
+                cur_ord = std::move(best_cand_ord);
+                cur_ev = best_cand_ev;
+                if (cur_ev.peak <= R) break;
+            }
+
+            if (seed_is_anchor && cur_ev.peak < anchor_best_peak) {
+                anchor_best_peak = cur_ev.peak;
+                anchor_best_order = cur_ord;
+            }
+            if (cur_ev.peak < best_peak) {
+                if (!best_order.empty()) second_best_order = best_order;
+                best_peak = cur_ev.peak;
+                best_order = cur_ord;
+                if (cur_ev.peak <= R && try_order(cur_ord, seed_is_anchor)) return out;
+            } else if (cur_ev.peak <= R && try_order(cur_ord, seed_is_anchor)) {
+                return out;
+            }
+
+            auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - ls_start).count();
+            if (elapsed_us >= 8000) break;
+        }
+    }
+
     if (diag_out) {
         diag_out->best_peak = best_peak;
         diag_out->best_order = best_order;
         diag_out->second_best_order = second_best_order;
+        diag_out->anchor_best_peak = anchor_best_peak;
+        diag_out->anchor_best_order = anchor_best_order;
     }
 
     out.peak_live = best_peak;
@@ -1798,7 +2192,8 @@ static ScheduleResult try_remat_split_to_48(
 
 static ScheduleResult schedule_dag_to_48(const Puzzle& p, const std::vector<DagNode>& raw_dag,
                                          u64 rng_seed = 42, int max_trials = 128,
-                                         bool run_post_opt = true, int max_remat_clones = 0) {
+                                         bool run_post_opt = true, int max_remat_clones = 0,
+                                         const std::vector<i64>& anchor_values = {}) {
     auto finalize = [&](ScheduleResult sr) -> ScheduleResult {
         if (!sr.valid) return sr;
         if (run_post_opt) {
@@ -1836,33 +2231,42 @@ static ScheduleResult schedule_dag_to_48(const Puzzle& p, const std::vector<DagN
         }
     }
 
-    // Stage 2: Full Multi-Heuristic + Stage 2.5 Bottleneck Squeezing (no-spill)
+    // Stage 2: Full Multi-Heuristic + Anchor Trials + Stage 2.5/2.6 Bottleneck Local Search (no-spill)
     Stage2Diag diag;
-    auto r1 = schedule_pruned_dag_stage2(p, dedup, rng_seed, max_trials, false, &diag);
+    auto r1 = schedule_pruned_dag_stage2(p, dedup, rng_seed, max_trials, false, &diag, anchor_values);
     if (r1.valid) return finalize(std::move(r1));
 
-    // Stage 2.8: Fast 1-Op Live-Range Splitting (Rematerialization) Fallback
+    // Stage 2.8: Upgraded 1-Op Live-Range Splitting (Rematerialization, max_clones <= 4)
     if (max_remat_clones > 0 && diag.best_peak > p.registers && !diag.best_order.empty()) {
-        int lim = std::min(3, max_remat_clones);
+        int lim = std::min(4, max_remat_clones);
         auto rm = try_remat_split_to_48(p, dedup, diag.best_order, lim, rng_seed);
         if (rm.valid) return finalize(std::move(rm));
         if (!diag.second_best_order.empty()) {
             auto rm2 = try_remat_split_to_48(p, dedup, diag.second_best_order, lim, rng_seed ^ 0x9999ULL);
             if (rm2.valid) return finalize(std::move(rm2));
         }
+        if (!diag.anchor_best_order.empty() &&
+            diag.anchor_best_order != diag.best_order &&
+            diag.anchor_best_order != diag.second_best_order) {
+            auto rm3 = try_remat_split_to_48(p, dedup, diag.anchor_best_order, lim, rng_seed ^ 0x5A5A5A5AULL);
+            if (rm3.valid) {
+                rm3.used_anchor = true;
+                return finalize(std::move(rm3));
+            }
+        }
     }
 
     // Also try no-dedup DCE DAG if distinct
     std::vector<DagNode> nodedup = prune_dag_only_dce(p, norm);
     if (!nodedup.empty() && nodedup.size() != dedup.size()) {
-        auto r2 = schedule_pruned_dag_stage2(p, nodedup, rng_seed ^ 0x55AA55AAULL, max_trials, false);
+        auto r2 = schedule_pruned_dag_stage2(p, nodedup, rng_seed ^ 0x55AA55AAULL, max_trials, false, nullptr, anchor_values);
         if (r2.valid) return finalize(std::move(r2));
     }
 
     // Stage 3: Min-Recompute Spill/Recompute fallback
-    auto s1 = schedule_pruned_dag_stage2(p, dedup, rng_seed, max_trials, true);
+    auto s1 = schedule_pruned_dag_stage2(p, dedup, rng_seed, max_trials, true, nullptr, anchor_values);
     if (!nodedup.empty() && nodedup.size() != dedup.size()) {
-        auto s2 = schedule_pruned_dag_stage2(p, nodedup, rng_seed ^ 0x55AA55AAULL, max_trials, true);
+        auto s2 = schedule_pruned_dag_stage2(p, nodedup, rng_seed ^ 0x55AA55AAULL, max_trials, true, nullptr, anchor_values);
         if (s2.valid && (!s1.valid || s2.program.size() < s1.program.size())) {
             return finalize(std::move(s2));
         }
@@ -3286,6 +3690,7 @@ static bool parse_augment_json(const std::string& line, AugmentRequest& req) {
 struct ScheduleRequest {
     Puzzle puzzle;
     std::vector<DagNode> nodes;
+    std::vector<i64> anchor_values;
     int trials = -1;
     i64 seed = -1;
     int max_remat_clones = -1;
@@ -3323,6 +3728,8 @@ static bool parse_schedule_json(const std::string& line, ScheduleRequest& req) {
             req.puzzle.registers = static_cast<int>(r);
         } else if (key == "nodes" || key == "dag") {
             if (!parse_dag_nodes_array(line, pos, req.nodes)) return false;
+        } else if (key == "anchor_values") {
+            if (!parse_i64_array(line, pos, req.anchor_values)) return false;
         } else if (key == "trials") {
             i64 v = -1;
             if (!parse_i64(line, pos, v)) return false;
@@ -3358,7 +3765,7 @@ int main(int argc, char** argv) {
     std::string mode;
     int default_max_nodes = 1800;
     int default_max_recipes = 9500;
-    int default_max_programs = 24;
+    int default_max_programs = 32;
     int default_max_cross_per_node = 16;
     int default_trials = 128;
     int default_max_remat_clones = 0;
@@ -3459,13 +3866,14 @@ int main(int argc, char** argv) {
             u64 sd = (req.seed >= 0) ? static_cast<u64>(req.seed) : default_seed;
             int mr = (req.max_remat_clones >= 0) ? req.max_remat_clones : default_max_remat_clones;
 
-            ScheduleResult sr = schedule_dag_to_48(req.puzzle, req.nodes, sd, tr, true, mr);
+            ScheduleResult sr = schedule_dag_to_48(req.puzzle, req.nodes, sd, tr, true, mr, req.anchor_values);
             std::string out = "{\"id\":\"" + escape_json_str(req.puzzle.id) +
                               "\",\"valid\":" + (sr.valid ? "true" : "false") +
                               ",\"instruction_count\":" + std::to_string(sr.program.size()) +
                               ",\"peak_live\":" + std::to_string(sr.peak_live) +
                               ",\"used_spill\":" + (sr.used_spill ? "true" : "false") +
                               ",\"used_fast_path\":" + (sr.used_fast_path ? "true" : "false") +
+                              ",\"used_anchor\":" + (sr.used_anchor ? "true" : "false") +
                               ",\"remat_clones\":" + std::to_string(sr.remat_clones) +
                               ",\"program\":" + serialize_program_json(sr.program) + "}\n";
             std::cout.write(out.data(), static_cast<std::streamsize>(out.size()));
