@@ -1410,9 +1410,10 @@ def discover_auto_basins(
     runs_dir: str | Path = "runs",
     max_archives: int = 8,
 ) -> list[Path]:
-    """Dataset-safe auto-discovery of up to `max_archives` most recent backbone/arbor basin archives
+    """Dataset-safe auto-discovery of up to `max_archives` most recent backbone/arbor/r1cong basin archives
     scanning `runs/*_cpp_backbone/basins_archive.jsonl`, `runs/basins_backbone_*.jsonl`,
-    `runs/*_cpp_arbor/basins_archive.jsonl`, and `runs/basins_arbor_*.jsonl`.
+    `runs/*_cpp_arbor/basins_archive.jsonl`, `runs/basins_arbor_*.jsonl`,
+    `runs/*_cpp_r1cong/basins_archive.jsonl`, and `runs/basins_r1cong_*.jsonl`.
 
     Peeks at the first line's `"id"` and strictly skips archives belonging to a different dataset
     (e.g., never loads `practice_*` archives when running on `scored_*` puzzles).
@@ -1434,6 +1435,8 @@ def discover_auto_basins(
         "basins_backbone_*.jsonl",
         "*_cpp_arbor/basins_archive.jsonl",
         "basins_arbor_*.jsonl",
+        "*_cpp_r1cong/basins_archive.jsonl",
+        "basins_r1cong_*.jsonl",
     ):
         for p in runs_path.glob(pat):
             if p.is_file():
@@ -1532,7 +1535,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--auto-runs",
         action="store_true",
-        help="Auto-select diverse valid runs in runs/ matching the puzzle dataset (best first), plus up to 10 recent dataset-matched backbone/arbor basin archives.",
+        help="Auto-select diverse valid runs in runs/ matching the puzzle dataset (best first), plus up to 12 recent dataset-matched backbone/arbor/r1cong basin archives.",
     )
     parser.add_argument(
         "--output",
@@ -1692,7 +1695,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 seen_archive_paths.add(rbp)
                 basin_archive_paths.append(bp)
     if args.auto_runs:
-        for bp in discover_auto_basins(all_puzzles, runs_dir=args.runs_dir, max_archives=10):
+        for bp in discover_auto_basins(all_puzzles, runs_dir=args.runs_dir, max_archives=12):
             rbp = bp.resolve()
             if rbp not in seen_archive_paths:
                 seen_archive_paths.add(rbp)
