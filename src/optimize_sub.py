@@ -56,6 +56,8 @@ VDAG_SA_V5_BINARY_NAME = "vdag_sa_v5.exe" if sys.platform == "win32" else "vdag_
 VDAG_SA_V5_BINARY_PATH = REPO_ROOT / "bin" / VDAG_SA_V5_BINARY_NAME
 MASSIVE_MITM_BINARY_NAME = "massive_mitm_opt.exe" if sys.platform == "win32" else "massive_mitm_opt"
 MASSIVE_MITM_BINARY_PATH = REPO_ROOT / "bin" / MASSIVE_MITM_BINARY_NAME
+MASSIVE_MITM_GB_BINARY_NAME = "massive_mitm_gb.exe" if sys.platform == "win32" else "massive_mitm_gb"
+MASSIVE_MITM_GB_BINARY_PATH = REPO_ROOT / "bin" / MASSIVE_MITM_GB_BINARY_NAME
 KSUM_MITM_BINARY_NAME = "ksum_mitm_opt.exe" if sys.platform == "win32" else "ksum_mitm_opt"
 KSUM_MITM_BINARY_PATH = REPO_ROOT / "bin" / KSUM_MITM_BINARY_NAME
 VHUB_TREE_BINARY_NAME = "vhub_tree_solver.exe" if sys.platform == "win32" else "vhub_tree_solver"
@@ -110,6 +112,11 @@ def optimize_programs(
     cluster_limit: int | None = None,
     r2_cap: int | None = None,
     r3_cap: int | None = None,
+    r4_cap: int | None = None,
+    max_ram_gb: float | None = None,
+    threads: int | None = None,
+    no_r4: bool = False,
+    no_cluster_ruin: bool = False,
     r2_massive_cap: int | None = None,
     r3_massive_cap: int | None = None,
     s_cap: int | None = None,
@@ -128,9 +135,9 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong"):
+    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "massive_mitm_gb", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong"):
         raise ValueError(
-            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', or 'r1cong'."
+            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'massive_mitm_gb', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', or 'r1cong'."
         )
     if len(puzzles) != len(programs):
         raise ValueError(
@@ -150,6 +157,7 @@ def optimize_programs(
     is_vdag_sa_v4 = engine == "vdag_sa_v4"
     is_vdag_sa_v5 = engine == "vdag_sa_v5"
     is_massive_mitm = engine == "massive_mitm"
+    is_massive_mitm_gb = engine == "massive_mitm_gb"
     is_ksum_mitm = engine == "ksum_mitm"
     is_vhub_opt = engine == "vhub_opt"
     is_deep_cong = engine == "deep_cong"
@@ -170,7 +178,7 @@ def optimize_programs(
             if is_ksum_mitm
             else (
                 4
-                if is_massive_mitm
+                if (is_massive_mitm or is_massive_mitm_gb)
                 else (
                     1
                     if (is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
@@ -200,7 +208,7 @@ def optimize_programs(
             if is_ksum_mitm
             else (
                 12.0
-                if is_massive_mitm
+                if (is_massive_mitm or is_massive_mitm_gb)
                 else (
                     14.0
                     if (is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
@@ -229,7 +237,7 @@ def optimize_programs(
             if is_vhub_opt
             else (
             400
-            if is_massive_mitm
+            if (is_massive_mitm or is_massive_mitm_gb)
             else (
                 1200
                 if (is_vdag_sa_v4 or is_vdag_sa_v5)
@@ -260,8 +268,10 @@ def optimize_programs(
             else (28 if (is_v4 or is_v5 or is_v6) else (24 if is_v2 else 12))
         )
     )
-    eff_r2_cap = r2_cap if r2_cap is not None else (1200000 if is_vdag_sa_v5 else 1000000)
-    eff_r3_cap = r3_cap if r3_cap is not None else 6000000
+    eff_r2_cap = r2_cap if r2_cap is not None else (24000000 if is_massive_mitm_gb else (1200000 if is_vdag_sa_v5 else 1000000))
+    eff_r3_cap = r3_cap if r3_cap is not None else (64000000 if is_massive_mitm_gb else 6000000)
+    eff_r4_cap = r4_cap if r4_cap is not None else 220000000
+    eff_max_ram_gb = max_ram_gb if max_ram_gb is not None else 6.5
     eff_r2_massive_cap = r2_massive_cap if r2_massive_cap is not None else 20000000
     eff_r3_massive_cap = r3_massive_cap if r3_massive_cap is not None else 24000000
     eff_s_cap = s_cap if s_cap is not None else 65536
@@ -282,7 +292,7 @@ def optimize_programs(
     )
     eff_seed = (
         (42 if seed is None else seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
         else seed
     )
 
@@ -313,6 +323,9 @@ def optimize_programs(
         else (
         KSUM_MITM_BINARY_PATH
         if is_ksum_mitm
+        else (
+            MASSIVE_MITM_GB_BINARY_PATH
+            if is_massive_mitm_gb
         else (
             MASSIVE_MITM_BINARY_PATH
             if is_massive_mitm
@@ -362,6 +375,7 @@ def optimize_programs(
         )
         )
         )
+        )
     )
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
@@ -392,6 +406,9 @@ def optimize_programs(
             else (
             "src/cpp/ksum_mitm_opt.cpp"
             if is_ksum_mitm
+            else (
+                "src/cpp/massive_mitm_gb.cpp"
+                if is_massive_mitm_gb
             else (
                 "src/cpp/massive_mitm_opt.cpp"
                 if is_massive_mitm
@@ -437,6 +454,7 @@ def optimize_programs(
                 )
             )
             )
+        )
         )
         )
         )
@@ -529,6 +547,36 @@ def optimize_programs(
             "--seed",
             str(eff_seed),
         ]
+    elif is_massive_mitm_gb:
+        cmd = [
+            str(bin_path),
+            "--rounds",
+            str(eff_rounds),
+            "--time-per-puzzle",
+            f"{eff_tpp:.4f}",
+            "--max-ram-gb",
+            f"{eff_max_ram_gb:.4f}",
+            "--r2-cap",
+            str(eff_r2_cap),
+            "--r3-cap",
+            str(eff_r3_cap),
+            "--r4-cap",
+            str(eff_r4_cap),
+            "--beam-w",
+            str(eff_beam_w),
+            "--seed",
+            str(eff_seed),
+        ]
+        if threads is not None:
+            cmd.extend(["--threads", str(threads)])
+        if no_r4:
+            cmd.append("--no-r4")
+        if no_cluster_ruin:
+            cmd.append("--no-cluster-ruin")
+        if export_basins is not None:
+            exp_p = Path(export_basins)
+            exp_p.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--export-basins", str(exp_p)])
     elif is_massive_mitm:
         cmd = [
             str(bin_path),
@@ -643,6 +691,16 @@ def optimize_programs(
         "defer": 0,
         "polish": 0,
     }
+    mmgb_wins: dict[str, int] = {
+        "leaf_r3": 0,
+        "r4_hit": 0,
+        "cluster_fan2": 0,
+        "hub_inject": 0,
+        "anchor_or_remat": 0,
+    }
+    max_peak_ram_mb = 0.0
+    max_r3_entries = 0
+    max_r4_entries = 0
     for puzzle, orig_prog, raw_line in zip(puzzles, parsed_inputs, out_lines):
         rec = json.loads(raw_line)
         if rec.get("id") != puzzle.id:
@@ -651,6 +709,12 @@ def optimize_programs(
             )
         if "archived_basins" in rec:
             total_archived_basins += int(rec["archived_basins"])
+        if "peak_ram_mb" in rec:
+            max_peak_ram_mb = max(max_peak_ram_mb, float(rec["peak_ram_mb"]))
+        if "r3_entries" in rec:
+            max_r3_entries = max(max_r3_entries, int(rec["r3_entries"]))
+        if "r4_entries" in rec:
+            max_r4_entries = max(max_r4_entries, int(rec["r4_entries"]))
         cand: Program = rec["program"]
         orig_res = verify_program(puzzle, orig_prog)
         cand_res = verify_program(puzzle, cand)
@@ -670,6 +734,10 @@ def optimize_programs(
             if isinstance(rwin, dict):
                 for rk in r1cong_wins:
                     r1cong_wins[rk] += int(rwin.get(rk, 0))
+            mwin = rec.get("mmgb_wins")
+            if isinstance(mwin, dict):
+                for mk in mmgb_wins:
+                    mmgb_wins[mk] += int(mwin.get(mk, 0))
         else:
             optimized.append(orig_prog)
     if stats_out is not None:
@@ -682,6 +750,12 @@ def optimize_programs(
             stats_out["archived_basins"] = total_archived_basins
         if is_r1cong:
             stats_out["r1cong_wins"] = r1cong_wins
+            stats_out["archived_basins"] = total_archived_basins
+        if is_massive_mitm_gb:
+            stats_out["mmgb_wins"] = mmgb_wins
+            stats_out["peak_ram_mb"] = round(max_peak_ram_mb, 2)
+            stats_out["r3_entries"] = max_r3_entries
+            stats_out["r4_entries"] = max_r4_entries
             stats_out["archived_basins"] = total_archived_basins
     return optimized
 
@@ -707,9 +781,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong"),
+        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "massive_mitm_gb", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong"),
         default="v2",
-        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', or 'r1cong' (Double-R_1 Exact Congruence, 3-Step V-Congruence, 1-Exit Bottleneck Hub Compressor & Heavy-Deferral Engine).",
+        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'massive_mitm_gb' (GB-scale R3/R4 + fan=2..4 cluster ruin + dag_scheduler v2), 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', or 'r1cong'.",
     )
     parser.add_argument(
         "--rounds",
@@ -750,8 +824,36 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--r3-cap",
         type=int,
-        default=6000000,
-        help="Max sorted R3 values per thread for v3 (default: 6000000).",
+        default=None,
+        help="Max sorted R3 entries (default: 64000000 for massive_mitm_gb, 6000000 for v3).",
+    )
+    parser.add_argument(
+        "--r4-cap",
+        type=int,
+        default=None,
+        help="Max stratified R4 entries for massive_mitm_gb (default: 220000000).",
+    )
+    parser.add_argument(
+        "--max-ram-gb",
+        type=float,
+        default=None,
+        help="Hard memory safety ceiling in GB for massive_mitm_gb (default: 6.5).",
+    )
+    parser.add_argument(
+        "--threads",
+        type=int,
+        default=None,
+        help="Optional OpenMP thread count override for massive_mitm_gb.",
+    )
+    parser.add_argument(
+        "--no-r4",
+        action="store_true",
+        help="Ablation flag for massive_mitm_gb: disable R4 table and R4 MITM queries.",
+    )
+    parser.add_argument(
+        "--no-cluster-ruin",
+        action="store_true",
+        help="Ablation flag for massive_mitm_gb: disable joint fan=2..4 cluster ruin and hub injection.",
     )
     parser.add_argument(
         "--r2-massive-cap",
@@ -901,6 +1003,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_vdag_sa_v4 = args.engine == "vdag_sa_v4"
     is_vdag_sa_v5 = args.engine == "vdag_sa_v5"
     is_massive_mitm = args.engine == "massive_mitm"
+    is_massive_mitm_gb = args.engine == "massive_mitm_gb"
     is_ksum_mitm = args.engine == "ksum_mitm"
     is_vhub_opt = args.engine == "vhub_opt"
     is_deep_cong = args.engine == "deep_cong"
@@ -921,7 +1024,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if is_ksum_mitm
             else (
                 4
-                if is_massive_mitm
+                if (is_massive_mitm or is_massive_mitm_gb)
                 else (
                     1
                     if (is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
@@ -951,7 +1054,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if is_ksum_mitm
             else (
                 12.0
-                if is_massive_mitm
+                if (is_massive_mitm or is_massive_mitm_gb)
                 else (
                     14.0
                     if (is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5)
@@ -980,7 +1083,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if is_vhub_opt
             else (
             400
-            if is_massive_mitm
+            if (is_massive_mitm or is_massive_mitm_gb)
             else (
                 1200
                 if (is_vdag_sa_v4 or is_vdag_sa_v5)
@@ -1011,8 +1114,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             else (28 if (is_v4 or is_v5 or is_v6) else (24 if is_v2 else 12))
         )
     )
-    eff_r2_cap = args.r2_cap if args.r2_cap is not None else (1200000 if is_vdag_sa_v5 else 1000000)
-    eff_r3_cap = args.r3_cap
+    eff_r2_cap = args.r2_cap if args.r2_cap is not None else (24000000 if is_massive_mitm_gb else (1200000 if is_vdag_sa_v5 else 1000000))
+    eff_r3_cap = args.r3_cap if args.r3_cap is not None else (64000000 if is_massive_mitm_gb else 6000000)
+    eff_r4_cap = args.r4_cap if args.r4_cap is not None else 220000000
+    eff_max_ram_gb = args.max_ram_gb if args.max_ram_gb is not None else 6.5
     eff_r2_massive_cap = args.r2_massive_cap if args.r2_massive_cap is not None else 20000000
     eff_r3_massive_cap = args.r3_massive_cap if args.r3_massive_cap is not None else 24000000
     eff_s_cap = args.s_cap if args.s_cap is not None else 65536
@@ -1033,7 +1138,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     eff_seed = (
         (42 if args.seed is None else args.seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
         else args.seed
     )
 
@@ -1056,6 +1161,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         run_id = f"{timestamp}_cpp_vhub_opt"
     elif is_ksum_mitm:
         run_id = f"{timestamp}_cpp_ksum_mitm"
+    elif is_massive_mitm_gb:
+        run_id = f"{timestamp}_cpp_massive_mitm_gb"
     elif is_massive_mitm:
         run_id = f"{timestamp}_cpp_massive_mitm"
     elif is_vdag_sa_v5:
@@ -1088,7 +1195,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     selected_in_progs = [raw_input_sub[p.id] for p in selected]
     opt_extra_stats: dict[str, Any] = {}
     export_basins_path: Path | None = None
-    if is_backbone or is_arbor or is_r1cong:
+    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb:
         export_basins_path = (
             Path(args.export_basins)
             if args.export_basins
@@ -1106,6 +1213,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         cluster_limit=eff_cluster_limit,
         r2_cap=eff_r2_cap,
         r3_cap=eff_r3_cap,
+        r4_cap=eff_r4_cap,
+        max_ram_gb=eff_max_ram_gb,
+        threads=args.threads,
+        no_r4=args.no_r4,
+        no_cluster_ruin=args.no_cluster_ruin,
         r2_massive_cap=eff_r2_massive_cap,
         r3_massive_cap=eff_r3_massive_cap,
         s_cap=eff_s_cap,
@@ -1199,6 +1311,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["s_cap"] = eff_s_cap
         params_dict["k_residues"] = eff_k_residues
         params_dict["seed"] = eff_seed
+    elif is_massive_mitm_gb:
+        params_dict["max_ram_gb"] = eff_max_ram_gb
+        params_dict["r2_cap"] = eff_r2_cap
+        params_dict["r3_cap"] = eff_r3_cap
+        params_dict["r4_cap"] = eff_r4_cap
+        params_dict["no_r4"] = bool(args.no_r4)
+        params_dict["no_cluster_ruin"] = bool(args.no_cluster_ruin)
+        if args.threads is not None:
+            params_dict["threads"] = args.threads
+        params_dict["seed"] = eff_seed
     elif is_massive_mitm:
         params_dict["r2_massive_cap"] = eff_r2_massive_cap
         params_dict["r3_massive_cap"] = eff_r3_massive_cap
@@ -1260,6 +1382,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         "cpp_ksum_mitm"
         if is_ksum_mitm
         else (
+            "cpp_massive_mitm_gb"
+            if is_massive_mitm_gb
+        else (
             "cpp_massive_mitm"
             if is_massive_mitm
         else (
@@ -1308,6 +1433,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         )
         )
+        )
     )
 
     summary: dict[str, Any] = {
@@ -1333,10 +1459,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         "params": params_dict,
         "submission_csv": str(out_csv),
     }
-    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong:
+    if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong:
         summary["seed"] = eff_seed
     if is_chokepoint or is_backbone or is_arbor or is_r1cong:
         summary["remat_wins"] = int(opt_extra_stats.get("remat_wins", 0))
+    if is_massive_mitm_gb:
+        summary["mmgb_wins"] = dict(opt_extra_stats.get("mmgb_wins", {}))
+        summary["peak_ram_mb"] = float(opt_extra_stats.get("peak_ram_mb", 0.0))
+        summary["r3_entries"] = int(opt_extra_stats.get("r3_entries", 0))
+        summary["r4_entries"] = int(opt_extra_stats.get("r4_entries", 0))
+        summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
+        if export_basins_path is not None:
+            summary["basins_archive"] = str(export_basins_path)
     if is_backbone:
         summary["basin_wins"] = dict(opt_extra_stats.get("basin_wins", {}))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
@@ -1413,6 +1547,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_arbor:
         print(
             f"Arbor wins: {summary['arbor_wins']} | "
+            f"Archived diverse basins: {summary['archived_basins']} "
+            f"({summary.get('basins_archive', '')})"
+        )
+    if is_massive_mitm_gb:
+        print(
+            f"MMGB wins: {summary['mmgb_wins']} | "
+            f"r3_entries={summary['r3_entries']:,} | r4_entries={summary['r4_entries']:,} | "
+            f"peak_ram_mb={summary['peak_ram_mb']:.2f} | "
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"
         )
