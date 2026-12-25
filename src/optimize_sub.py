@@ -509,6 +509,10 @@ def optimize_programs(
             "--seed",
             str(eff_seed),
         ]
+        if export_basins is not None:
+            exp_p = Path(export_basins)
+            exp_p.parent.mkdir(parents=True, exist_ok=True)
+            cmd.extend(["--export-basins", str(exp_p)])
     elif is_deep_cong:
         cmd = [
             str(bin_path),
@@ -761,6 +765,9 @@ def optimize_programs(
             stats_out["r1cong_wins"] = r1cong_wins
             stats_out["anchor_wins"] = total_anchor_wins
             stats_out["archived_basins"] = total_archived_basins
+        if is_deep_cong_v2:
+            stats_out["anchor_wins"] = total_anchor_wins
+            stats_out["archived_basins"] = total_archived_basins
         if is_massive_mitm_gb:
             stats_out["mmgb_wins"] = mmgb_wins
             stats_out["peak_ram_mb"] = round(max_peak_ram_mb, 2)
@@ -956,7 +963,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional JSONL output path for verified diverse near-best basins "
-            "(backbone/arbor/r1cong engines; defaults to <run_dir>/basins_archive.jsonl)."
+            "(backbone/arbor/r1cong/massive_mitm_gb/deep_cong_v2 engines; defaults to <run_dir>/basins_archive.jsonl)."
         ),
     )
     return parser
@@ -1207,7 +1214,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     selected_in_progs = [raw_input_sub[p.id] for p in selected]
     opt_extra_stats: dict[str, Any] = {}
     export_basins_path: Path | None = None
-    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb:
+    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb or is_deep_cong_v2:
         export_basins_path = (
             Path(args.export_basins)
             if args.export_basins
@@ -1473,7 +1480,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong:
         summary["seed"] = eff_seed
-    if is_chokepoint or is_backbone or is_arbor or is_r1cong:
+    if is_chokepoint or is_backbone or is_arbor or is_r1cong or is_deep_cong_v2:
         summary["remat_wins"] = int(opt_extra_stats.get("remat_wins", 0))
     if is_massive_mitm_gb:
         summary["mmgb_wins"] = dict(opt_extra_stats.get("mmgb_wins", {}))
@@ -1497,6 +1504,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary["basins_archive"] = str(export_basins_path)
     if is_r1cong:
         summary["r1cong_wins"] = dict(opt_extra_stats.get("r1cong_wins", {}))
+        summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
+        summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
+        if export_basins_path is not None:
+            summary["basins_archive"] = str(export_basins_path)
+    if is_deep_cong_v2:
         summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
@@ -1551,7 +1563,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"min={summary['min_instructions']}, max={report.max_instructions} ops, "
         f"max_bytes={report.max_bytes:,}, elapsed={elapsed_sec:.2f}s"
     )
-    if is_chokepoint or is_backbone or is_arbor or is_r1cong:
+    if is_chokepoint or is_backbone or is_arbor or is_r1cong or is_deep_cong_v2:
         print(f"Rematerialization wins: {summary['remat_wins']}")
     if is_backbone:
         print(
@@ -1577,6 +1589,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_r1cong:
         print(
             f"R1Cong wins: {summary['r1cong_wins']} | "
+            f"Anchor wins: {summary['anchor_wins']} | "
+            f"Archived diverse basins: {summary['archived_basins']} "
+            f"({summary.get('basins_archive', '')})"
+        )
+    if is_deep_cong_v2:
+        print(
             f"Anchor wins: {summary['anchor_wins']} | "
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"

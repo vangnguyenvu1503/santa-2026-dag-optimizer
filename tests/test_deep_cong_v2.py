@@ -5,13 +5,22 @@ from __future__ import annotations
 import csv
 import json
 import math
+import os
+import subprocess
+import sys
 import time
 from pathlib import Path
+from typing import Any
 
-from src.merger import load_submission_csv
+from src.merger import load_submission_csv, write_submission_csv_atomic
 from src.optimize_sub import (
     main as optimize_sub_main,
     optimize_programs,
+)
+from src.recombine_cpsat import (
+    discover_auto_basins,
+    load_basins_archive_jsonl,
+    main as recombine_main,
 )
 from src.run_exp import main as run_exp_main
 from src.solvers import SOLVER_REGISTRY, get_solver
@@ -582,3 +591,339 @@ class TestRobustnessAndCliIntegration:
         assert lines[0]["params"]["engine"] == "deep_cong_v2"
         assert lines[0]["params"]["sa_iters"] == 30
         assert "per_family" in lines[0]
+        assert "remat_wins" in lines[0]
+        assert "anchor_wins" in lines[0]
+        assert "archived_basins" in lines[0]
+        assert "basins_archive" in lines[0]
+        assert Path(lines[0]["basins_archive"]).is_file()
+
+
+def _subproc_env() -> dict[str, str]:
+    env = os.environ.copy()
+    ucrt = Path(r"C:\msys64\ucrt64\bin")
+    if sys.platform == "win32" and ucrt.is_dir():
+        cur = env.get("PATH", "")
+        if str(ucrt).lower() not in cur.lower():
+            env["PATH"] = f"{ucrt};{cur}" if cur else str(ucrt)
+    return env
+
+
+class TestDagSchedulerV2TopKAndBasinsExport:
+    """Upgraded deep_cong_v2 proofs:
+    1. 48-reg anchor + <=4-clone remat compilation on a peak_live==51 barrier DAG.
+    2. Register-pressure-aware Top-K candidate ranking & trial compilation (live/local vs dead-before-peak).
+    3. --export-basins JSONL schema & Super CP-SAT --extra-basins / --auto-runs compatibility + 0 warnings.
+    """
+
+    def test_v2_48reg_anchor_and_multiclone_remat_compilation_proof(self) -> None:
+        # 4 starting values (regs 0..3 stay live across the entire 48/48 saturation barrier)
+        s0, s1, s2, s3 = 13, 17, 19, 23
+        sv = (s0, s1, s2, s3)
+        prog: list[list[object]] = []
+        vals: dict[int, int] = {0: s0, 1: s1, 2: s2, 3: s3}
+
+        # 3 early 1-op values w1, w2, w3 (regs 4, 5, 6), consumed immediately BEFORE the 48/48 barrier
+        w1 = s0 * s1  # 221
+        w2 = s1 * s2  # 323
+        w3 = s2 * s3  # 437
+        prog.append(["*", 0, 1, 4]); vals[4] = w1
+        prog.append(["*", 1, 2, 5]); vals[5] = w2
+        prog.append(["*", 2, 3, 6]); vals[6] = w3
+        # Fold w1, w2, w3 into x_0 (reg 4) so regs 5, 6 are freed before the barrier
+        prog.append(["*", 4, 5, 4]); vals[4] = w1 * w2
+        prog.append(["+", 4, 6, 4]); vals[4] = vals[4] + w3
+
+        # 44-node saturation barrier: regs 0..3 (sv) + regs 4..47 (44 live nodes) = 48 live!
+        for k in range(1, 44):
+            prev_r = 4 + (k - 1)
+            cur_r = 4 + k
+            add_r = k % 4
+            prog.append(["+", prev_r, add_r, cur_r])
+            vals[cur_r] = vals[prev_r] + vals[add_r]
+        for k in range(42, -1, -1):
+            xr = 4 + k
+            prog.append(["+", 47, xr, 47])
+            vals[47] = vals[47] + vals[xr]
+        # Pin all 4 starting values AFTER the barrier via 1-op targets z2..z5 (cannot be reassociated!)
+        z = vals[47]
+        z_pins = []
+        for r_sv in range(4):
+            prog.append(["+", 47, r_sv, 4 + r_sv])
+            z_pins.append(z + sv[r_sv])
+
+        # Post-barrier target T = (z * w2 + w3) * w1 + w3 (4 DAG ops in 2-step linear congruence!)
+        # Because z is post-barrier, {s0..s3} are pinned post-barrier by z_pins, and {w1, w2, w3} all died
+        # pre-barrier, deduplicated DAG has exact mathematical cutwidth == 51!
+        # With 3-clone remat of {w1, w2, w3} from always-live {s0..s3}, compiles to 4 + 3 = 7 ops!
+        q1 = z * w2 + w3
+        t_val = q1 * w1 + w3
+        assert t_val.bit_length() <= 58
+
+        # Bloated post-barrier binary chain for T (uses only regs 8, 9 -> peak_live == 48)
+        prog.append(["/", 0, 0, 8])  # r8 = 1
+        _append_binary_chain(prog, t_val, reg_one=8, reg_acc=9)
+        in_len = len(prog)
+        vl = t_val + w3 + 1_000_000
+        puzzle = _make_puzzle(
+            "dc2_v2_48reg_remat_51live",
+            sv,
+            (z, *z_pins, t_val),
+            value_limit=vl,
+        )
+        assert verify_program(puzzle, prog).valid
+
+        iso_args = ("--no-dom-collapse", "--no-detach-flip", "--no-unpin", "--no-cluster-ruin")
+        stats_with: dict[str, Any] = {}
+        opt_with = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="deep_cong_v2",
+            sa_iters=0,
+            time_per_puzzle=6.0,
+            seed=42,
+            extra_args=iso_args,
+            stats_out=stats_with,
+        )[0]
+        vr_with = verify_program(puzzle, opt_with)
+        assert vr_with.valid, vr_with.error
+        assert vr_with.instruction_count <= in_len - 45, (
+            f"Expected upgraded dag_scheduler v2 remat to save >= 45 ops "
+            f"({in_len} -> <= {in_len - 45}), got {vr_with.instruction_count} (stats={stats_with})"
+        )
+        assert (stats_with.get("remat_wins", 0) >= 1 or stats_with.get("anchor_wins", 0) >= 1), (
+            f"Expected remat_wins >= 1 or anchor_wins >= 1, got {stats_with}"
+        )
+
+        # Ablation: with --no-remat, remat_wins must be 0 and upgraded remat compiler must not be worse
+        stats_no: dict[str, Any] = {}
+        opt_no = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="deep_cong_v2",
+            sa_iters=0,
+            time_per_puzzle=4.0,
+            seed=42,
+            extra_args=("--no-remat",) + iso_args,
+            stats_out=stats_no,
+        )[0]
+        assert verify_program(puzzle, opt_no).valid
+        assert stats_no.get("remat_wins", 0) == 0
+        assert vr_with.instruction_count <= len(opt_no)
+
+    def test_v2_register_aware_topk_selection_proof(self) -> None:
+        # Saturated 48-reg puzzle where post-barrier target T has TWO exact 4-op 2-step congruences:
+        #   - BAD:  (b_U * b_Q + b_V) * b_P + z  (4 dead-before-peak multi-op nodes -> peak_live == 52, spills!)
+        #           with b_P = 2*g_P > g_P and b_Q = 2*g_Q > g_Q so unranked descending-divisor scan hits BAD first!
+        #   - GOOD: (g_U * g_Q + g_V) * g_P + z  (post-barrier live/local nodes -> dead_before_peak_pulls == 0, peak == 48!)
+        # Exact identity: ((4*b_U) * (b_Q/2) + (2*b_V)) * (b_P/2) + z == (b_U * b_Q + b_V) * b_P + z!
+        s0, s1, s2, s3 = 101, 137, 251, 389
+        sv = (s0, s1, s2, s3)
+        prog: list[list[object]] = []
+        vals: dict[int, int] = {0: s0, 1: s1, 2: s2, 3: s3}
+
+        # Pre-barrier dead-before-peak multi-op nodes (none 1-op rematerializable from sv!)
+        prog.append(["+", 0, 1, 4]); vals[4] = s0 + s1
+        prog.append(["+", 2, 3, 5]); vals[5] = s2 + s3
+        prog.append(["*", 4, 3, 6]); vals[6] = vals[4] * s3
+        prog.append(["+", 6, 6, 6]); vals[6] = vals[6] * 2             # b_P = 2 * g_P
+        prog.append(["*", 5, 2, 7]); vals[7] = vals[5] * s2
+        prog.append(["+", 7, 7, 7]); vals[7] = vals[7] * 2             # b_Q = 2 * g_Q
+        prog.append(["+", 0, 2, 8]); vals[8] = s0 + s2
+        prog.append(["*", 8, 1, 8]); vals[8] = vals[8] * s1            # b_U
+        prog.append(["+", 1, 3, 9]); vals[9] = s1 + s3
+        prog.append(["*", 9, 0, 9]); vals[9] = vals[9] * s0            # b_V
+        b_P, b_Q, b_U, b_V = vals[6], vals[7], vals[8], vals[9]
+        # Consume all 4 BEFORE barrier into x_0 (reg 4) so all 4 die before peak_lo!
+        prog.append(["+", 6, 7, 4]); vals[4] = b_P + b_Q
+        prog.append(["+", 4, 8, 4]); vals[4] = vals[4] + b_U
+        prog.append(["+", 4, 9, 4]); vals[4] = vals[4] + b_V
+
+        # 44-node saturation barrier (regs 0..3 + regs 4..47 = 48 live!)
+        for k in range(1, 44):
+            prev_r = 4 + (k - 1)
+            cur_r = 4 + k
+            add_r = k % 4
+            prog.append(["+", prev_r, add_r, cur_r])
+            vals[cur_r] = vals[prev_r] + vals[add_r]
+        for k in range(42, -1, -1):
+            xr = 4 + k
+            prog.append(["+", 47, xr, 47])
+            vals[47] = vals[47] + vals[xr]
+        for r_sv in range(4):
+            prog.append(["*", 47, r_sv, 47])
+            vals[47] = vals[47] * vals[r_sv]
+        z = vals[47]
+        prog.append(["+", 47, 1, 4])
+        z2 = z + s1
+
+        # Post-barrier live/local anchors (pinned as targets so they live AFTER the barrier!)
+        prog.append(["+", 0, 1, 4]); vals[4] = s0 + s1
+        prog.append(["*", 4, 3, 5]); vals[5] = vals[4] * s3            # g_P = b_P / 2
+        prog.append(["+", 2, 3, 6]); vals[6] = s2 + s3
+        prog.append(["*", 6, 2, 7]); vals[7] = vals[6] * s2            # g_Q = b_Q / 2
+        prog.append(["+", 0, 2, 8]); vals[8] = s0 + s2
+        prog.append(["+", 8, 8, 9]); vals[9] = vals[8] * 2
+        prog.append(["+", 9, 9, 10]); vals[10] = vals[9] * 2
+        prog.append(["*", 10, 1, 11]); vals[11] = vals[10] * s1        # g_U = 4 * b_U
+        prog.append(["+", 1, 3, 12]); vals[12] = s1 + s3
+        prog.append(["+", 12, 12, 13]); vals[13] = vals[12] * 2
+        prog.append(["*", 13, 0, 14]); vals[14] = vals[13] * s0        # g_V = 2 * b_V
+        g_P, g_Q, g_U, g_V = vals[5], vals[7], vals[11], vals[14]
+        assert g_P * 2 == b_P and g_Q * 2 == b_Q and g_U == 4 * b_U and g_V == 2 * b_V
+
+        t_bad = (b_U * b_Q + b_V) * b_P + z
+        t_good = (g_U * g_Q + g_V) * g_P + z
+        assert t_bad == t_good
+        t_val = t_good
+        assert t_val.bit_length() <= 60
+
+        # Bloated 10-op post-barrier exclusive leaf for T (peak_live == 48)
+        prog.extend([
+            ["/", 0, 0, 15],       # 1
+            ["+", 11, 15, 16],     # g_U + 1
+            ["*", 16, 7, 17],      # (g_U + 1) * g_Q
+            ["-", 17, 7, 18],      # g_U * g_Q
+            ["+", 18, 14, 19],     # g_U * g_Q + g_V
+            ["+", 19, 15, 20],     # q1 + 1
+            ["*", 20, 5, 21],      # (q1 + 1) * g_P
+            ["-", 21, 5, 22],      # q1 * g_P
+            ["+", 22, 47, 23],     # T (Wait: make it 10 ops cleanly with +1 / -1)
+            ["+", 23, 15, 24],     # T + 1
+            ["-", 24, 15, 25],     # T (11 ops!)
+        ])
+        in_len = len(prog)
+        vl = t_val + g_P + 1_000_000
+        puzzle = _make_puzzle(
+            "dc2_v2_topk_pressure_proof",
+            sv,
+            (z, z2, g_P, g_Q, g_U, g_V, t_val),
+            value_limit=vl,
+        )
+        assert verify_program(puzzle, prog).valid
+
+        opt = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="deep_cong_v2",
+            sa_iters=0,
+            time_per_puzzle=6.0,
+            seed=42,
+            extra_args=(
+                "--no-remat",
+                "--no-dom-collapse",
+                "--no-detach-flip",
+                "--no-unpin",
+                "--no-cluster-ruin",
+            ),
+        )[0]
+        vr = verify_program(puzzle, opt)
+        assert vr.valid, vr.error
+        # Even with --no-remat, register-aware Top-K picks GOOD live/local (11 -> 4 ops, -7 ops!)
+        assert vr.instruction_count <= in_len - 5, (
+            f"Expected register-aware Top-K to select live/local candidate "
+            f"({in_len} -> <= {in_len - 5}), got {vr.instruction_count}"
+        )
+
+    def test_v2_export_basins_cpsat_compatibility_and_auto_discovery(self, tmp_path: Path) -> None:
+        practice = load_puzzles(DATA_DIR / "practice_puzzles.csv")[:3]
+        base = BaselineSolver()
+        in_progs = [base.solve(p) for p in practice]
+        arch_path = tmp_path / "basins_deep_cong_v2_test.jsonl"
+        stats: dict[str, Any] = {}
+
+        opt_progs = optimize_programs(
+            practice,
+            in_progs,
+            engine="deep_cong_v2",
+            sa_iters=40,
+            time_per_puzzle=3.0,
+            seed=42,
+            export_basins=arch_path,
+            stats_out=stats,
+        )
+        for p, old_p, new_p in zip(practice, in_progs, opt_progs):
+            vr = verify_program(p, new_p)
+            assert vr.valid, vr.error
+            assert vr.instruction_count <= len(old_p)
+
+        assert arch_path.is_file()
+        raw_lines = [ln for ln in arch_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert len(raw_lines) == len(practice)
+        valid_tags = {"dc2_dom", "dc2_detach", "dc2_leaf", "dc2_cluster", "dc2_unpin", "dc2_sa"}
+        puz_by_id = {p.id: p for p in practice}
+        total_basins = 0
+        for ln in raw_lines:
+            rec = json.loads(ln)
+            assert rec["id"] in puz_by_id
+            basins = rec["basins"]
+            assert isinstance(basins, list)
+            assert len(basins) <= 4, f"Expected per-puzzle cap <= 4 basins, got {len(basins)}"
+            for b in basins:
+                assert b["tag"] in valid_tags
+                assert isinstance(b["ops"], int)
+                assert isinstance(b["half_step"], int)
+                assert isinstance(b["ft_step"], int)
+                assert verify_program(puz_by_id[rec["id"]], b["program"]).valid
+                total_basins += 1
+        assert stats.get("archived_basins", 0) == total_basins
+
+        # Verify CP-SAT load_basins_archive_jsonl loads cleanly
+        loaded = load_basins_archive_jsonl(arch_path, puz_by_id)
+        assert sum(len(v) for v in loaded.values()) == total_basins
+
+        # Verify Super CP-SAT --extra-basins and --auto-runs discover & splice deep_cong_v2 basins!
+        p_sp = _make_puzzle("scored_0001", (2, 3, 5), (30,), value_limit=100)
+        puzzles_csv = tmp_path / "puzzles_cpsat.csv"
+        with puzzles_csv.open("w", encoding="utf-8", newline="") as f:
+            w = csv.writer(f, lineterminator="\n")
+            w.writerow(["id", "starting_values", "targets", "value_limit", "registers"])
+            w.writerow([p_sp.id, json.dumps(list(p_sp.starting_values)), json.dumps(list(p_sp.targets)), p_sp.value_limit, p_sp.registers])
+
+        inc_csv = tmp_path / "inc.csv"
+        bloated = [["+", 0, 1, 3], ["*", 3, 2, 4], ["+", 4, 2, 5]]  # 3 ops
+        write_submission_csv_atomic(inc_csv, [p_sp.id], {p_sp.id: serialize_program(bloated)}, puzzles_csv=puzzles_csv)
+
+        runs_dir = tmp_path / "runs_cpsat"
+        dc2_dir = runs_dir / "20261225_100000_cpp_deep_cong_v2"
+        dc2_dir.mkdir(parents=True)
+        dc2_arch = dc2_dir / "basins_archive.jsonl"
+        dc2_arch.write_text(
+            json.dumps({
+                "id": p_sp.id,
+                "basins": [{"tag": "dc2_dom", "ops": 2, "half_step": 1, "ft_step": 1, "program": [["*", 0, 1, 3], ["*", 3, 2, 4]]}],
+            }) + "\n",
+            encoding="utf-8",
+        )
+        discovered = discover_auto_basins([p_sp], runs_dir=runs_dir, max_archives=12)
+        assert dc2_arch.resolve() in {p.resolve() for p in discovered}
+
+        out_csv = tmp_path / "cpsat_out.csv"
+        rc = recombine_main([
+            "--puzzles", str(puzzles_csv),
+            "--inputs", str(inc_csv),
+            "--extra-basins", str(dc2_arch),
+            "--output", str(out_csv),
+            "--runs-dir", str(runs_dir),
+            "--workers", "1",
+            "--time-per-puzzle", "3.0",
+        ])
+        assert rc == 0
+        rep = verify_submission_csv(puzzles_csv, out_csv)
+        assert rep.valid
+        assert rep.total_instructions == 2
+
+    def test_v2_zero_compiler_warnings_deep_cong_v2(self) -> None:
+        src = REPO_ROOT / "src/cpp/deep_cong_v2.cpp"
+        proc = subprocess.run(
+            [
+                "g++", "-std=c++17", "-O2", "-fopenmp", "-Wall", "-Wextra",
+                "-fsyntax-only", str(src),
+            ],
+            env=_subproc_env(),
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        assert proc.returncode == 0, f"Compile check failed: {proc.stderr}"
+        assert proc.stderr.strip() == "", f"Compiler warnings in deep_cong_v2.cpp:\n{proc.stderr}"

@@ -2146,6 +2146,8 @@ def discover_auto_basins(
         "basins_arbor_*.jsonl",
         "*_cpp_r1cong/basins_archive.jsonl",
         "basins_r1cong_*.jsonl",
+        "*_cpp_deep_cong_v2/basins_archive.jsonl",
+        "basins_deep_cong_v2_*.jsonl",
     ):
         for p in runs_path.glob(pat):
             if p.is_file():
