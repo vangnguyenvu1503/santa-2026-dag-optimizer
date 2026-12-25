@@ -670,6 +670,7 @@ def optimize_programs(
 
     optimized: list[Program] = []
     total_remat_wins = 0
+    total_anchor_wins = 0
     total_archived_basins = 0
     basin_wins: dict[str, int] = {
         "core_surgery": 0,
@@ -728,6 +729,8 @@ def optimize_programs(
             optimized.append(cand)
             if "remat_wins" in rec:
                 total_remat_wins += int(rec["remat_wins"])
+            if "anchor_wins" in rec:
+                total_anchor_wins += int(rec["anchor_wins"])
             if "cluster_bridge_hits" in rec:
                 total_cluster_bridge_hits += int(rec["cluster_bridge_hits"])
             bwin = rec.get("basin_win")
@@ -756,6 +759,7 @@ def optimize_programs(
             stats_out["archived_basins"] = total_archived_basins
         if is_r1cong:
             stats_out["r1cong_wins"] = r1cong_wins
+            stats_out["anchor_wins"] = total_anchor_wins
             stats_out["archived_basins"] = total_archived_basins
         if is_massive_mitm_gb:
             stats_out["mmgb_wins"] = mmgb_wins
@@ -1493,6 +1497,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary["basins_archive"] = str(export_basins_path)
     if is_r1cong:
         summary["r1cong_wins"] = dict(opt_extra_stats.get("r1cong_wins", {}))
+        summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
             summary["basins_archive"] = str(export_basins_path)
@@ -1572,6 +1577,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_r1cong:
         print(
             f"R1Cong wins: {summary['r1cong_wins']} | "
+            f"Anchor wins: {summary['anchor_wins']} | "
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"
         )

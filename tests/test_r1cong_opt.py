@@ -748,6 +748,7 @@ class TestReproducibilityMonotonicityEdgeCasesAndCli:
         assert rec["solver"] == "cpp_r1cong"
         assert rec["seed"] == 42
         assert "remat_wins" in rec
+        assert "anchor_wins" in rec
         assert "r1cong_wins" in rec
         assert set(rec["r1cong_wins"].keys()) == {"leaf_r1", "hub_r1", "step3", "defer", "polish"}
         assert "archived_basins" in rec
@@ -771,3 +772,235 @@ class TestReproducibilityMonotonicityEdgeCasesAndCli:
         )
         assert proc.returncode == 0, f"Compile check failed: {proc.stderr}"
         assert proc.stderr.strip() == "", f"Compiler warnings in r1cong_opt.cpp:\n{proc.stderr}"
+
+
+class TestR1CongV2MultiCloneRematAndPressureTopK:
+    """v2 Proofs:
+    1. Multi-clone (2..4) remat + incumbent-anchored Double-R_1 on a saturated 48-reg puzzle
+       where Double-R_1 saves >= 3 DAG ops but yields peak_live == 50..51 under naive greedy.
+    2. Register-pressure-aware Top-K candidate ranking & trial compilation on a saturated 48-reg
+       puzzle with two equal-DAG-length Double-R_1 rewrites (bad dead-before-peak vs good live/local).
+    """
+
+    def test_v2_multiclone_remat_double_r1_saturated_48reg_proof(self) -> None:
+        # 4 starting values (regs 0..3 stay live across the entire 48/48 barrier)
+        s0, s1, s2, s3 = 13, 17, 19, 23
+        sv = (s0, s1, s2, s3)
+        prog: list[list[object]] = []
+        vals: dict[int, int] = {0: s0, 1: s1, 2: s2, 3: s3}
+
+        # 3 early 1-op values w1, w2, w3 (regs 4, 5, 6), consumed BEFORE the 48/48 barrier
+        # (non-factorable combination w1*w2 + w3 so algebraic_rewrite_dag keeps all 3!)
+        w1 = s0 * s1  # 221
+        w2 = s1 * s2  # 323
+        w3 = s2 * s3  # 437
+        prog.append(["*", 0, 1, 4]); vals[4] = w1
+        prog.append(["*", 1, 2, 5]); vals[5] = w2
+        prog.append(["*", 2, 3, 6]); vals[6] = w3
+        # Consume w1, w2, w3 immediately into x_0 (reg 4), freeing regs 5, 6 before barrier!
+        prog.append(["*", 4, 5, 4]); vals[4] = w1 * w2
+        prog.append(["+", 4, 6, 4]); vals[4] = vals[4] + w3
+
+        # 44-node saturation barrier: regs 0..3 (sv) + regs 4..47 (44 live nodes) = 48 live!
+        for k in range(1, 44):
+            prev_r = 4 + (k - 1)
+            cur_r = 4 + k
+            add_r = k % 4
+            prog.append(["+", prev_r, add_r, cur_r])
+            vals[cur_r] = vals[prev_r] + vals[add_r]
+        for k in range(42, -1, -1):
+            xr = 4 + k
+            prog.append(["+", 47, xr, 47])
+            vals[47] = vals[47] + vals[xr]
+        # Pin all 4 starting values across the entire barrier into z (reg 47)
+        for r_sv in range(4):
+            prog.append(["*", 47, r_sv, 47])
+            vals[47] = vals[47] * vals[r_sv]
+        z = vals[47]
+        # Add 1-op sibling target z2 = z + s1 so z has excl == 0 (barrier stays intact!)
+        prog.append(["+", 47, 1, 4])
+        z2 = z + s1
+
+        # Post-barrier target T with z in the INNERMOST step d2 so ALL THREE of {w1, w2, w3}
+        # MUST cross the 48/48 barrier in the deduplicated DAG -> mathematical cutwidth == 51!
+        #   d2 = z + s0 (R_1, post-barrier), d1 = w3 + s1 (R_1), d0 = w3 + s2 (R_1)
+        #   T  = ((d2 * w2 + d1) * w1) + d0  (7 DAG ops -> peak_live == 51!)
+        # With 3-clone remat of {w1, w2, w3} from always-live {s0..s3}, compiled = 7 + 3 = 10 ops!
+        d2 = z + s0
+        d1 = w3 + s1
+        d0 = w3 + s2
+        T = (d2 * w2 + d1) * w1 + d0
+        assert T.bit_length() <= 58
+
+        # Bloated post-barrier binary chain for T (uses only regs 4, 5 -> peak_live == 48,
+        # zero overlap with {w1, w2, w3} so initial lift/dedup cannot collapse it!)
+        prog.append(["/", 0, 0, 4])  # r4 = 1
+        _append_binary_chain(prog, T, reg_one=4, reg_acc=5)
+        in_len = len(prog)
+        vl = T + d0 + 1_000_000
+        puzzle = Puzzle(
+            id="r1cong_v2_multiclone_remat_51live",
+            starting_values=sv,
+            targets=(z, z2, T),
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="independent",
+        )
+        assert verify_program(puzzle, prog).valid
+
+        stats_with: dict[str, Any] = {}
+        opt_with = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="r1cong",
+            sa_iters=0,
+            time_per_puzzle=6.0,
+            seed=42,
+            extra_args=("--no-step3", "--no-hubs", "--no-defer", "--no-polish"),
+            stats_out=stats_with,
+        )[0]
+        vr_with = verify_program(puzzle, opt_with)
+        assert vr_with.valid, vr_with.error
+        # Binary chain (~75 ops) -> 7 DAG ops + 3 remat clones = 10 ops (massive savings!)
+        assert vr_with.instruction_count <= in_len - 40, (
+            f"Expected multi-clone remat Double-R_1 to save >= 40 ops ({in_len} -> <= {in_len - 40}), "
+            f"got {vr_with.instruction_count} (stats={stats_with})"
+        )
+        assert stats_with.get("r1cong_wins", {}).get("leaf_r1", 0) >= 1, (
+            f"Expected leaf_r1 >= 1, got {stats_with}"
+        )
+        assert (stats_with.get("remat_wins", 0) >= 1 or stats_with.get("anchor_wins", 0) >= 1), (
+            f"Expected remat_wins >= 1 or anchor_wins >= 1, got {stats_with}"
+        )
+
+    def test_v2_register_aware_topk_prefers_live_over_dead_before_peak(self) -> None:
+        # Construct a saturated 48-reg puzzle where target T has TWO equal-DAG-length (7-op)
+        # Double-R_1 rewrites:
+        #   - BAD rewrite uses dead-before-peak multi-op nodes {b_P, b_Q, b_U, b_V}
+        #     (each >= 2 ops from non-live intermediates, so NOT 1-op rematerializable -> peak_live == 52!)
+        #     AND b_P = 2*P > P, b_Q = 2*Q > Q so a naive descending multiplier scan hits BAD first!
+        #   - GOOD rewrite uses post-barrier live/local nodes {P, Q, g_U, g_V, z}
+        #     (dead_before_peak_pulls == 0 -> peak_live == 48, zero spills!)
+        # Exact identity: ((4*u0)*Q + (2*v0))*P + d0 == (u0*(2*Q) + v0)*(2*P) + d0!
+        s0, s1, s2, s3 = 101, 137, 251, 389
+        sv = (s0, s1, s2, s3)
+        prog: list[list[object]] = []
+        vals: dict[int, int] = {0: s0, 1: s1, 2: s2, 3: s3}
+
+        # Pre-barrier dead-before-peak 2-op/3-op nodes (none 1-op rematerializable from sv!):
+        #   t_a = s0 + s1 = 238, t_b = s2 + s3 = 640
+        #   b_P = 2 * P where P = t_a * s3 = 92,582 -> b_P = 185,164 (3-op chain)
+        #   b_Q = 2 * Q where Q = t_b * s2 = 160,640 -> b_Q = 321,280 (3-op chain)
+        #   b_U = (s0 + s2) * s1 = 48,224 (2-op chain)
+        #   b_V = (s1 + s3) * s0 = 53,126 (2-op chain)
+        #   d2_bad = b_U * s3 (R_1 of bad!), d1_bad = b_V * s2 (R_1 of bad!)
+        prog.append(["+", 0, 1, 4]); vals[4] = s0 + s1                  # r4 = 238
+        prog.append(["+", 2, 3, 5]); vals[5] = s2 + s3                  # r5 = 640
+        prog.append(["*", 4, 3, 6]); vals[6] = vals[4] * s3             # r6 = P_pre (temp, will be overwritten? No, fold into b_P!)
+        prog.append(["+", 6, 6, 6]); vals[6] = vals[6] * 2              # r6 = b_P = 2*P (185,164)
+        prog.append(["*", 5, 2, 7]); vals[7] = vals[5] * s2             # r7 = Q_pre
+        prog.append(["+", 7, 7, 7]); vals[7] = vals[7] * 2              # r7 = b_Q = 2*Q (321,280)
+        prog.append(["+", 0, 2, 8]); vals[8] = s0 + s2                  # r8 = 352
+        prog.append(["*", 8, 1, 8]); vals[8] = vals[8] * s1             # r8 = b_U (48,224)
+        prog.append(["+", 1, 3, 9]); vals[9] = s1 + s3                  # r9 = 526
+        prog.append(["*", 9, 0, 9]); vals[9] = vals[9] * s0             # r9 = b_V (53,126)
+        b_P, b_Q, b_U, b_V = vals[6], vals[7], vals[8], vals[9]
+        # Consume b_P, b_Q, b_U, b_V BEFORE barrier into x_0 (reg 4) so all 4 die before peak_lo!
+        prog.append(["+", 6, 7, 4]); vals[4] = b_P + b_Q
+        prog.append(["+", 4, 8, 4]); vals[4] = vals[4] + b_U
+        prog.append(["+", 4, 9, 4]); vals[4] = vals[4] + b_V
+
+        # 44-node saturation barrier (regs 0..3 + regs 4..47 = 48 live!)
+        for k in range(1, 44):
+            prev_r = 4 + (k - 1)
+            cur_r = 4 + k
+            add_r = k % 4
+            prog.append(["+", prev_r, add_r, cur_r])
+            vals[cur_r] = vals[prev_r] + vals[add_r]
+        for k in range(42, -1, -1):
+            xr = 4 + k
+            prog.append(["+", 47, xr, 47])
+            vals[47] = vals[47] + vals[xr]
+        for r_sv in range(4):
+            prog.append(["*", 47, r_sv, 47])
+            vals[47] = vals[47] * vals[r_sv]
+        z = vals[47]
+        prog.append(["+", 47, 1, 4])
+        z2 = z + s1
+
+        # Post-barrier live/local anchors (pinned as targets so they live AFTER the 48/48 barrier!):
+        #   g_P = b_P / 2 = 92,582,  g_Q = b_Q / 2 = 160,640
+        #   g_U = 4 * b_U = 192,896, g_V = 2 * b_V = 106,252
+        # Build them cleanly post-barrier in regs 4..15:
+        prog.append(["+", 0, 1, 4]); vals[4] = s0 + s1                  # 238 (remat post-barrier)
+        prog.append(["*", 4, 3, 5]); vals[5] = vals[4] * s3             # g_P = 92,582
+        prog.append(["+", 2, 3, 6]); vals[6] = s2 + s3                  # 640
+        prog.append(["*", 6, 2, 7]); vals[7] = vals[6] * s2             # g_Q = 160,640
+        prog.append(["+", 0, 2, 8]); vals[8] = s0 + s2                  # 352
+        prog.append(["+", 8, 8, 9]); vals[9] = vals[8] * 2              # 704
+        prog.append(["+", 9, 9, 10]); vals[10] = vals[9] * 2            # 1408
+        prog.append(["*", 10, 1, 11]); vals[11] = vals[10] * s1         # g_U = 4 * b_U
+        prog.append(["+", 1, 3, 12]); vals[12] = s1 + s3                # 526
+        prog.append(["+", 12, 12, 13]); vals[13] = vals[12] * 2         # 1052
+        prog.append(["*", 13, 0, 14]); vals[14] = vals[13] * s0         # g_V = 2 * b_V
+        g_P, g_Q, g_U, g_V = vals[5], vals[7], vals[11], vals[14]
+        assert g_P * 2 == b_P and g_Q * 2 == b_Q and g_U == 4 * b_U and g_V == 2 * b_V
+
+        # Target T with TWO exact 7-op Double-R_1 rewrites:
+        #   BAD:  ((b_U*s3) * b_Q + (b_V*s2)) * b_P + (z + s0)
+        #   GOOD: ((g_U*s3) * g_Q + (g_V*s2)) * g_P + (z + s0)
+        d0 = z + s0
+        T_bad_formula = ((b_U * s3) * b_Q + (b_V * s2)) * b_P + d0
+        T_good_formula = ((g_U * s3) * g_Q + (g_V * s2)) * g_P + d0
+        assert T_bad_formula == T_good_formula
+        T = T_good_formula
+        assert T.bit_length() <= 60
+
+        # Bloated 12-op exclusive leaf for T (post-barrier, peak == 48)
+        prog.extend([
+            ["/", 0, 0, 15],      # 1
+            ["+", 3, 15, 16],     # s3 + 1
+            ["*", 11, 16, 17],    # g_U * (s3 + 1)
+            ["-", 17, 11, 18],    # g_U * s3 = d2_good
+            ["*", 18, 7, 19],     # d2_good * g_Q
+            ["*", 14, 2, 20],     # g_V * s2 = d1_good
+            ["+", 19, 20, 21],    # q1
+            ["*", 21, 5, 22],     # q1 * g_P
+            ["+", 47, 0, 23],     # d0
+            ["+", 23, 15, 24],    # d0 + 1
+            ["+", 22, 24, 25],    # T + 1
+            ["-", 25, 15, 26],    # T (12-op exclusive leaf!)
+        ])
+        in_len = len(prog)
+        vl = T + d0 + 1_000_000
+        puzzle = Puzzle(
+            id="r1cong_v2_topk_pressure_ranking_proof",
+            starting_values=sv,
+            targets=(z, z2, g_P, g_Q, g_U, g_V, T),
+            value_limit=vl,
+            registers=NUM_REGISTERS,
+            family="independent",
+        )
+        assert verify_program(puzzle, prog).valid
+
+        stats: dict[str, Any] = {}
+        opt = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="r1cong",
+            sa_iters=0,
+            time_per_puzzle=6.0,
+            seed=42,
+            extra_args=("--no-step3", "--no-hubs", "--no-defer", "--no-polish", "--no-remat"),
+            stats_out=stats,
+        )[0]
+        vr = verify_program(puzzle, opt)
+        assert vr.valid, vr.error
+        # Even with --no-remat, pressure-aware Top-K picks the GOOD live/local rewrite (12 -> 7 ops, -5 ops!)
+        assert vr.instruction_count <= in_len - 4, (
+            f"Expected pressure-aware Top-K to select live/local rewrite ({in_len} -> <= {in_len - 4}), "
+            f"got {vr.instruction_count} (stats={stats})"
+        )
+        assert stats.get("r1cong_wins", {}).get("leaf_r1", 0) >= 1, (
+            f"Expected leaf_r1 >= 1, got {stats}"
+        )
