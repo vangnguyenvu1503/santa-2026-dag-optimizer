@@ -757,6 +757,7 @@ def optimize_programs(
         stats_out["remat_wins"] = total_remat_wins
         if is_backbone:
             stats_out["basin_wins"] = basin_wins
+            stats_out["anchor_wins"] = total_anchor_wins
             stats_out["archived_basins"] = total_archived_basins
         if is_arbor:
             stats_out["arbor_wins"] = arbor_wins
@@ -1494,6 +1495,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary["basins_archive"] = str(export_basins_path)
     if is_backbone:
         summary["basin_wins"] = dict(opt_extra_stats.get("basin_wins", {}))
+        summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
             summary["basins_archive"] = str(export_basins_path)
@@ -1568,6 +1570,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_backbone:
         print(
             f"Basin wins: {summary['basin_wins']} | "
+            f"Anchor wins: {summary['anchor_wins']} | "
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"
         )
