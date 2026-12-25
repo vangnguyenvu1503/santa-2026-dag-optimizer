@@ -493,7 +493,7 @@ def optimize_programs(
             "--seed",
             str(eff_seed),
         ]
-        if (is_backbone or is_arbor or is_r1cong) and export_basins is not None:
+        if (is_backbone or is_arbor or is_r1cong or is_chokepoint) and export_basins is not None:
             exp_p = Path(export_basins)
             exp_p.parent.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--export-basins", str(exp_p)])
@@ -766,7 +766,7 @@ def optimize_programs(
             stats_out["r1cong_wins"] = r1cong_wins
             stats_out["anchor_wins"] = total_anchor_wins
             stats_out["archived_basins"] = total_archived_basins
-        if is_deep_cong_v2:
+        if is_deep_cong_v2 or is_chokepoint:
             stats_out["anchor_wins"] = total_anchor_wins
             stats_out["archived_basins"] = total_archived_basins
         if is_massive_mitm_gb:
@@ -964,7 +964,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional JSONL output path for verified diverse near-best basins "
-            "(backbone/arbor/r1cong/massive_mitm_gb/deep_cong_v2 engines; defaults to <run_dir>/basins_archive.jsonl)."
+            "(backbone/arbor/r1cong/massive_mitm_gb/deep_cong_v2/chokepoint engines; defaults to <run_dir>/basins_archive.jsonl)."
         ),
     )
     return parser
@@ -1215,7 +1215,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     selected_in_progs = [raw_input_sub[p.id] for p in selected]
     opt_extra_stats: dict[str, Any] = {}
     export_basins_path: Path | None = None
-    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb or is_deep_cong_v2:
+    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb or is_deep_cong_v2 or is_chokepoint:
         export_basins_path = (
             Path(args.export_basins)
             if args.export_basins
@@ -1510,7 +1510,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
             summary["basins_archive"] = str(export_basins_path)
-    if is_deep_cong_v2:
+    if is_deep_cong_v2 or is_chokepoint:
         summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
@@ -1596,7 +1596,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"
         )
-    if is_deep_cong_v2:
+    if is_deep_cong_v2 or is_chokepoint:
         print(
             f"Anchor wins: {summary['anchor_wins']} | "
             f"Archived diverse basins: {summary['archived_basins']} "
