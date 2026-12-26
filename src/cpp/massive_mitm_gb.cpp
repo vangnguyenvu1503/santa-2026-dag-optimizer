@@ -1,24 +1,24 @@
-// GB-Scale Shared-Memory Parallel Massive-MITM + Super-Cluster v2 Engine
+// GB-Scale Shared-Memory Parallel Massive-MITM + Super-Cluster v3 Engine
 // (`cpp_massive_mitm_gb` -> `bin/massive_mitm_gb.exe`)
 // Santa 2026 - The Elf Calculator
 //
-// Key upgrades in Super-Cluster v2 (2026-12-24):
-//   1. Decoupled Engine 1 R_3 from R_4 (gated on eff_r3_cap > 0, never disabled by --no-r4,
-//      RAM-lean < 750 MB peak RAM under --no-r4 with clean buffer handoff before Engine 2).
-//   2. Expanded `enumerate_fan234_clusters`: retains all shared_cnt >= 2 clusters, adds
-//      Heavy Single-Hub clusters (shared_cnt == 1, fan=2 excl>=7 or fan=3..4 excl>=10),
-//      4-target merged clusters from overlapping fan=2/fan=3 masks, and top <= 8
-//      Algebraic-Affinity Virtual Pairs (bit-gap >= 10, gcd >= 128, or near-multiple).
-//   3. Supercharged Step 2A Cluster Rebuild:
-//      - 3A: Incremental 2-Op New-Node Bridge ((x op b) op z, (b op c) op x, and affine
-//        q = round(T_i / x) congruence) anchored on newly added cluster intermediates N_new.
-//      - 3B: Top-K (K=3) diverse T_0 chains with +1 slack exploration (when excl >= 10)
-//        ranked by (chain_len, sum_min_bit_gap_to_remaining_targets).
-//      - 3C: Adaptive cluster beam budget (75 ms / width 420 when !enable_r4 or tpp >= 14s
-//        for top 8 clusters) + diverse equal/near-equal (<= best+1, >= 4 new vals) archiving.
-//   4. Supercharged Step 2B `hub_inject`: Common-Quotient / Congruence hubs h = round(T_i / q)
-//      and |T_i +- T_j| / d, plus top <= 6 highest-voted 2-op hubs h in R_2(d_base) with
-//      2-op new-node bridge acceleration and strict < best_len commit guard.
+// Key upgrades in v3 (2026-12-26):
+//   1. Internal 1-Exit Shared-Core Cone MITM (`core_1exit`, Cycle-Free `V_non_desc(u)`):
+//      - Exact PostDomCone analysis for strictly internal shared_core nodes (non-start,
+//        non-target, reach >= 2, dom_gain >= 4) with O(1) 384-node forbidden bitmask.
+//      - Zero-rebuild shared V_all R_1/R_2/E1_R3 table reuse with earliest-step collision
+//        preference + targeted collision-free Mini-R_2 fallback (<= 140 nodes, < 8 ms)
+//        for top-4 largest cones (dom_gain >= 5) with 0 strict shared-table hits.
+//      - Register-aware Top-K (K=4) ranking by (cost, dead_before_peak_pulls, max_span_ext)
+//        + embedded dag_scheduler v2 compilation.
+//   2. Balanced (2+2) 5-Op MITM Probe (`bal_r2r2`: `R_2_probe op R_2 = T`):
+//      - Compact deduplicated R_2_probe slice (<= 16,384 entries) probed across all 5+
+//        exact ops (+, -, rev-, *, /) on both internal cones (dom_gain >= 5) and leaf
+//        targets (excl >= 5), with O(1) forbidden-operand checks.
+//   3. Neutral Core-Swap Kick (`delta == 0`) & Diverse Core Basin Archiving:
+//      - Archives valid == best_len (or best_len+1 with strictly lower peak_live/steps_at_48)
+//        core-cone rewrites replacing >= 3 distinct non-start values (<= 6 basins/puzzle),
+//        and accepts 1 neutral delta==0 core-cone swap into P_work after 0-improvement rounds.
 //
 // Compile with:
 //   g++ -std=c++17 -O3 -march=native -fopenmp -Wall -Wextra src/cpp/massive_mitm_gb.cpp -o bin/massive_mitm_gb.exe
@@ -112,6 +112,8 @@ struct MmgbOpts {
     bool enable_engine2 = true;
     bool enable_r4 = true;
     bool enable_cluster_ruin = true;
+    bool enable_core_1exit = true;
+    bool enable_bal_r2r2 = true;
     bool enable_beam = true;
     bool skip_tiny = true;
     bool test_roundtrip = false;
@@ -1911,9 +1913,9 @@ static ScheduleResult schedule_dag_v2(const Puzzle& p, const std::vector<DagNode
         return r1;
     }
 
-    // Stage 2.8: Upgraded <= 4-Clone Rematerialization (seeding best, 2nd-best, AND anchor_best_order!)
+    // Stage 2.8: Upgraded Rematerialization (seeding best, 2nd-best, AND anchor_best_order!)
     if (!preserve_dead_vals && max_remat_clones > 0 && diag.best_peak > p.registers && !diag.best_order.empty()) {
-        int lim = std::min(4, max_remat_clones);
+        int lim = std::min(6, max_remat_clones);
         auto rm = try_remat_split_to_48(p, dag, diag.best_order, lim, rng_seed);
         if (rm.valid) {
             auto opt = post_cse_dce_program(p, rm.program);
@@ -2126,8 +2128,40 @@ static void drop_nodes_and_prune(const std::vector<DagNode>& dag, const DagInfo&
 struct DagPressureProfile {
     bool valid = false;
     int peak_live = 0;
+    int steps_at_R = 0;
+    int peak_lo = -1;
+    int peak_hi = -1;
+    std::vector<int> pos_of;
+    std::vector<int> last_use;
     std::unordered_map<i64, uint8_t> val_bp;
+    std::unordered_map<i64, int> val_to_node;
 };
+
+static void compute_prog_pressure(const Puzzle& p, const std::vector<Instr>& prog,
+                                  int& peak_out, int& steps_at_R_out) {
+    peak_out = 0;
+    steps_at_R_out = 0;
+    const int R = p.registers;
+    const int m = static_cast<int>(prog.size());
+    if (R <= 0 || R > 64 || m == 0) return;
+
+    u64 live = 0ULL;
+    int pk = 0;
+    int at_r = 0;
+    for (int k = m - 1; k >= 0; --k) {
+        const Instr& ins = prog[static_cast<size_t>(k)];
+        u64 after_no_d = live & ~(1ULL << ins.d);
+        u64 before_k = after_no_d | (1ULL << ins.i) | (1ULL << ins.j);
+        int cnt_before = popcount64(before_k);
+        int cnt_after = popcount64(after_no_d | (1ULL << ins.d));
+        int cur_live = std::max(cnt_before, cnt_after);
+        if (cur_live > pk) pk = cur_live;
+        if (cur_live >= R) ++at_r;
+        live = before_k;
+    }
+    peak_out = pk;
+    steps_at_R_out = at_r;
+}
 
 static DagPressureProfile compute_dag_pressure_profile(const Puzzle& p,
                                                        const std::vector<DagNode>& dag,
@@ -2153,6 +2187,7 @@ static DagPressureProfile compute_dag_pressure_profile(const Puzzle& p,
     int live = 0;
     for (int i = 0; i < n_sv; ++i) if (rem_c[i] > 0) ++live;
     int pk = live;
+    int at_r = 0;
     std::vector<int> live_at(M, 0);
     for (int t = 0; t < M; ++t) {
         int u = topo_order[t], p1 = dag[u].p1, p2 = dag[u].p2, freed = 0;
@@ -2161,11 +2196,16 @@ static DagPressureProfile compute_dag_pressure_profile(const Puzzle& p,
         int pk_t = live + (freed == 0 ? 1 : 0);
         live_at[t] = pk_t;
         pk = std::max(pk, pk_t);
+        if (pk_t >= p.registers) ++at_r;
         live = live - freed + (fanout[u] > 0 ? 1 : 0);
     }
 
     prof.peak_live = pk;
+    prof.steps_at_R = at_r;
+    prof.pos_of = pos_of;
+    prof.last_use = last_use;
     prof.val_bp.reserve(static_cast<size_t>(N) * 2 + 16);
+    prof.val_to_node.reserve(static_cast<size_t>(N) * 2 + 16);
     const int thresh = std::max(std::max(1, p.registers - 4), pk - 2);
     int w_lo = -1, w_hi = -1;
     if (pk >= thresh) {
@@ -2174,6 +2214,13 @@ static DagPressureProfile compute_dag_pressure_profile(const Puzzle& p,
                 if (w_lo < 0) w_lo = t;
                 w_hi = t;
             }
+        }
+    }
+    const int pk_thresh = std::max(std::max(1, p.registers - 2), pk - 1);
+    for (int t = 0; t < M; ++t) {
+        if (live_at[t] >= pk_thresh) {
+            if (prof.peak_lo < 0) prof.peak_lo = t;
+            prof.peak_hi = t;
         }
     }
     for (int u = 0; u < N; ++u) {
@@ -2187,10 +2234,110 @@ static DagPressureProfile compute_dag_pressure_profile(const Puzzle& p,
             else if (end_t < w_hi) bp = 2;
             else bp = 1;
         }
-        prof.val_bp[static_cast<i64>(dag[u].val)] = bp;
+        i64 dv = static_cast<i64>(dag[u].val);
+        prof.val_bp[dv] = bp;
+        if (prof.val_to_node.find(dv) == prof.val_to_node.end()) prof.val_to_node[dv] = u;
     }
     prof.valid = true;
     return prof;
+}
+
+// Fast 384-node bitset (6 x uint64_t) with overflow vector fallback for N > 384
+struct NodeBitset384 {
+    std::array<uint64_t, 6> w{};
+    std::vector<uint8_t> overflow;
+
+    inline void reset() {
+        w.fill(0ULL);
+        overflow.clear();
+    }
+    inline void set(int idx) {
+        if (idx < 0) return;
+        if (idx < 384) {
+            w[static_cast<size_t>(idx >> 6)] |= (1ULL << (idx & 63));
+        } else {
+            size_t o = static_cast<size_t>(idx - 384);
+            if (o >= overflow.size()) overflow.resize(o + 1, 0);
+            overflow[o] = 1;
+        }
+    }
+    inline bool test(int idx) const {
+        if (idx < 0) return true;
+        if (idx < 384) return ((w[static_cast<size_t>(idx >> 6)] >> (idx & 63)) & 1ULL) != 0ULL;
+        size_t o = static_cast<size_t>(idx - 384);
+        return (o < overflow.size()) && (overflow[o] != 0);
+    }
+};
+
+struct PostDomCone {
+    int u = -1;
+    int dom_gain = 0;
+    int deps = 0;
+    int u_bitlen = 0;
+    std::vector<uint8_t> in_fwd;
+    std::vector<uint8_t> ext_reach;
+    std::vector<int> v_safe_ids;
+    std::unordered_set<i64> v_safe_vals;
+    NodeBitset384 forbidden_mask;  // bits set for desc(u) | dom_cone(u) | {u}
+};
+
+static PostDomCone compute_post_dom_cone(const std::vector<DagNode>& dag, const DagInfo& info, int u) {
+    PostDomCone cone;
+    const int N = info.N;
+    const int n_sv = info.n_sv;
+    if (u < n_sv || u >= N) return cone;
+
+    cone.u = u;
+    cone.deps = info.node_aff_count[u];
+    cone.u_bitlen = bitlen64(static_cast<i64>(dag[u].val));
+    cone.in_fwd.assign(N, 0);
+    cone.ext_reach.assign(N, 0);
+
+    std::vector<int> q;
+    q.reserve(N);
+    for (int c : info.consumers[u]) {
+        if (!cone.in_fwd[c]) { cone.in_fwd[c] = 1; q.push_back(c); }
+    }
+    for (size_t head = 0; head < q.size(); ++head) {
+        int cur = q[head];
+        for (int c : info.consumers[cur]) {
+            if (!cone.in_fwd[c]) { cone.in_fwd[c] = 1; q.push_back(c); }
+        }
+    }
+
+    q.clear();
+    for (int i = 0; i < n_sv; ++i) cone.ext_reach[i] = 1;
+    for (int tn : info.tnode) {
+        if (tn >= 0 && tn < N && !cone.ext_reach[tn]) {
+            cone.ext_reach[tn] = 1;
+            q.push_back(tn);
+        }
+    }
+    for (size_t head = 0; head < q.size(); ++head) {
+        int w = q[head];
+        if (w == u || w < n_sv) continue;
+        int p1 = dag[w].p1, p2 = dag[w].p2;
+        if (!cone.ext_reach[p1]) { cone.ext_reach[p1] = 1; q.push_back(p1); }
+        if (!cone.ext_reach[p2]) { cone.ext_reach[p2] = 1; q.push_back(p2); }
+    }
+
+    int priv_cnt = 0;
+    for (int w = n_sv; w < N; ++w) {
+        if (w != u && !cone.ext_reach[w]) ++priv_cnt;
+    }
+    cone.dom_gain = cone.ext_reach[u] ? (1 + priv_cnt) : 0;
+
+    cone.v_safe_ids.reserve(N);
+    cone.v_safe_vals.reserve(static_cast<size_t>(N) * 2 + 16);
+    for (int w = 0; w < N; ++w) {
+        if (cone.ext_reach[w] && w != u && !cone.in_fwd[w]) {
+            cone.v_safe_ids.push_back(w);
+            cone.v_safe_vals.insert(static_cast<i64>(dag[w].val));
+        } else {
+            cone.forbidden_mask.set(w);
+        }
+    }
+    return cone;
 }
 
 static std::vector<DagNode> fast_algebraic_dag_polish(const Puzzle& p, const std::vector<DagNode>& dag) {
@@ -2269,6 +2416,7 @@ struct ArchivedBasin {
     int half_step = 0;
     int ft_step = 0;
     int peak_live = 48;
+    int steps_at_R = 0;
     std::vector<Instr> program;
     std::vector<uint64_t> non_target_vals;
 };
@@ -2368,34 +2516,40 @@ struct BasinArchiveCollector {
     std::vector<ArchivedBasin> pool;
 
     void submit_program(const Puzzle& p, const std::vector<Instr>& prog,
-                        const std::string& tag, int ref_best_len, int peak_live = 48) {
+                        const std::string& tag, int ref_best_len, int peak_live = 48,
+                        int steps_at_R = 0) {
         const int ops = static_cast<int>(prog.size());
         if (ops > ref_best_len + TIER1_LOWPK_SLACK) return;
         if (!verify_program_exact(p, prog)) return;
         int ft_s = 0, half_s = 0;
         compute_prog_step_metrics(p, prog, ft_s, half_s);
         auto nt_vals = extract_sorted_non_target_vals(p, prog);
+        const bool is_core_tag = (tag == "core_1exit" || tag == "bal_r2r2");
+        const size_t min_nd = is_core_tag ? 3ULL : 4ULL;
         for (auto& ex : pool) {
             double jd = jaccard_diff_sorted(nt_vals, ex.non_target_vals);
             size_t nd = count_diff_in_a_not_b_sorted(nt_vals, ex.non_target_vals);
-            if (jd < 0.03 && nd < 4) {
-                if (ops < ex.ops || (ops == ex.ops && peak_live < ex.peak_live)) {
+            if (jd < 0.03 && nd < min_nd) {
+                if (ops < ex.ops || (ops == ex.ops && (peak_live < ex.peak_live ||
+                                                       (peak_live == ex.peak_live && steps_at_R < ex.steps_at_R)))) {
                     ex.tag = tag;
                     ex.ops = ops;
                     ex.half_step = half_s;
                     ex.ft_step = ft_s;
                     ex.peak_live = peak_live;
+                    ex.steps_at_R = steps_at_R;
                     ex.program = prog;
                     ex.non_target_vals = std::move(nt_vals);
                 }
                 return;
             }
         }
-        pool.push_back(ArchivedBasin{tag, ops, half_s, ft_s, peak_live, prog, std::move(nt_vals)});
+        pool.push_back(ArchivedBasin{tag, ops, half_s, ft_s, peak_live, steps_at_R, prog, std::move(nt_vals)});
         if (pool.size() > MAX_RAW_POOL) {
             std::sort(pool.begin(), pool.end(), [](const ArchivedBasin& a, const ArchivedBasin& b) {
                 if (a.ops != b.ops) return a.ops < b.ops;
                 if (a.peak_live != b.peak_live) return a.peak_live < b.peak_live;
+                if (a.steps_at_R != b.steps_at_R) return a.steps_at_R < b.steps_at_R;
                 return a.half_step < b.half_step;
             });
             pool.resize(MAX_RAW_POOL);
@@ -2417,8 +2571,11 @@ struct BasinArchiveCollector {
             const bool cluster_diverse =
                 (b.ops <= best_len + 1) && (ndiff >= 4) &&
                 (b.tag == "cluster_fan2" || b.tag == "hub_inject");
-            if (!cluster_diverse && jdiff < MIN_JACCARD_DIFF) continue;
-            if (cluster_diverse || b.ops <= best_len + TIER1_OPS_SLACK ||
+            const bool core_diverse =
+                (b.ops <= best_len + 1) && (ndiff >= 3) &&
+                (b.tag == "core_1exit" || b.tag == "bal_r2r2");
+            if (!cluster_diverse && !core_diverse && jdiff < MIN_JACCARD_DIFF) continue;
+            if (cluster_diverse || core_diverse || b.ops <= best_len + TIER1_OPS_SLACK ||
                 (b.ops <= best_len + TIER1_LOWPK_SLACK && (b.peak_live <= p.registers - 2 || jdiff >= 0.15))) {
                 eligible.push_back(&b);
             }
@@ -2426,22 +2583,27 @@ struct BasinArchiveCollector {
         std::sort(eligible.begin(), eligible.end(), [](const ArchivedBasin* a, const ArchivedBasin* b) {
             if (a->ops != b->ops) return a->ops < b->ops;
             if (a->peak_live != b->peak_live) return a->peak_live < b->peak_live;
+            if (a->steps_at_R != b->steps_at_R) return a->steps_at_R < b->steps_at_R;
             if (a->half_step != b->half_step) return a->half_step < b->half_step;
             return a->tag < b->tag;
         });
 
         auto is_distinct = [&](const ArchivedBasin* cand) -> bool {
+            const bool cand_core = (cand->tag == "core_1exit" || cand->tag == "bal_r2r2");
             for (const auto& s : selected) {
                 double jd = jaccard_diff_sorted(cand->non_target_vals, s.non_target_vals);
                 size_t nd = count_diff_in_a_not_b_sorted(cand->non_target_vals, s.non_target_vals);
-                if (jd < MIN_JACCARD_DIFF && nd < 4) {
+                size_t thresh_nd = (cand_core || s.tag == "core_1exit" || s.tag == "bal_r2r2") ? 3ULL : 4ULL;
+                if (jd < MIN_JACCARD_DIFF && nd < thresh_nd) {
                     return false;
                 }
             }
             return true;
         };
 
-        static const char* TAG_ORDER[5] = {"cluster_fan2", "hub_inject", "r4_hit", "leaf_r3", "anchor_or_remat"};
+        static const char* TAG_ORDER[7] = {
+            "core_1exit", "bal_r2r2", "cluster_fan2", "hub_inject", "r4_hit", "leaf_r3", "anchor_or_remat"
+        };
         for (const char* want_tag : TAG_ORDER) {
             if (selected.size() >= TOP_K) break;
             for (const ArchivedBasin* cand : eligible) {
@@ -2950,6 +3112,7 @@ struct DagChainCand {
     int cost = INF_INT;
     int bp_score = 0;
     bool used_r4 = false;
+    bool used_bal_r2r2 = false;
     std::vector<RepairStep> steps;
 };
 
@@ -3016,6 +3179,63 @@ static bool append_chain_to_dag(const Puzzle& p, std::vector<DagNode>& dag,
     return true;
 }
 
+static std::vector<DagNode> splice_single_dom_collapse(
+    const Puzzle& p, const std::vector<DagNode>& dag,
+    const PostDomCone& cone, const std::vector<RepairStep>& new_steps) {
+
+    const int N = static_cast<int>(dag.size());
+    const int n_sv = static_cast<int>(p.starting_values.size());
+    const int u = cone.u;
+    if (u < n_sv || u >= N) return {};
+    const i64 u_val = static_cast<i64>(dag[u].val);
+
+    std::vector<DagNode> cand;
+    cand.reserve(static_cast<size_t>(N) + new_steps.size() + 4);
+    std::vector<int> old_to_new(N, -1);
+    std::unordered_map<uint64_t, uint16_t> val_id;
+    val_id.reserve(static_cast<size_t>(N) * 2 + 16);
+
+    for (int w : cone.v_safe_ids) {
+        uint16_t nid = static_cast<uint16_t>(cand.size());
+        DagNode dn = dag[w];
+        if (w >= n_sv) {
+            int np1 = old_to_new[dn.p1], np2 = old_to_new[dn.p2];
+            if (np1 < 0 || np2 < 0) return {};
+            dn.p1 = static_cast<uint16_t>(np1);
+            dn.p2 = static_cast<uint16_t>(np2);
+        }
+        cand.push_back(dn);
+        old_to_new[w] = nid;
+        if (!val_id.count(dn.val)) val_id[dn.val] = nid;
+    }
+
+    for (const auto& st : new_steps) {
+        if (val_id.count(static_cast<uint64_t>(st.val))) continue;
+        auto it1 = val_id.find(static_cast<uint64_t>(st.a));
+        auto it2 = val_id.find(static_cast<uint64_t>(st.b));
+        if (it1 == val_id.end() || it2 == val_id.end()) return {};
+        i64 chk = 0;
+        if (!eval_op_safe(st.op, st.a, st.b, p.value_limit, chk) || chk != st.val) return {};
+        uint16_t nid = static_cast<uint16_t>(cand.size());
+        cand.push_back(DagNode{static_cast<uint64_t>(st.val), it1->second, it2->second, st.op});
+        val_id[static_cast<uint64_t>(st.val)] = nid;
+    }
+    auto it_u = val_id.find(static_cast<uint64_t>(u_val));
+    if (it_u == val_id.end()) return {};
+    old_to_new[u] = it_u->second;
+
+    for (int w = n_sv; w < N; ++w) {
+        if (!cone.in_fwd[w] || !cone.ext_reach[w] || w == u) continue;
+        int np1 = old_to_new[dag[w].p1], np2 = old_to_new[dag[w].p2];
+        if (np1 < 0 || np2 < 0) return {};
+        uint16_t nid = static_cast<uint16_t>(cand.size());
+        cand.push_back(DagNode{dag[w].val, static_cast<uint16_t>(np1), static_cast<uint16_t>(np2), dag[w].op});
+        old_to_new[w] = nid;
+    }
+
+    return prune_and_dedup_dag(p, cand);
+}
+
 // ============================================================================
 // 7. Engine 1 — Low-Pressure Value-DAG R_2 & Stratified E1_R3
 //    Targeting <= 5-op (40b), <= 6-op (50b), and <= 7-op (60b) hits!
@@ -3023,17 +3243,21 @@ static bool append_chain_to_dag(const Puzzle& p, std::vector<DagNode>& dag,
 
 struct Engine1Context {
     static constexpr size_t MAX_VLP = 160;
+    static constexpr size_t MAX_VLP_CORE = 255;
     static constexpr size_t MAX_R1 = 120000;
 
     std::vector<i64> v_vals;
     std::vector<uint8_t> v_bp;
     std::vector<int> v_fanout;
+    std::vector<uint16_t> v_dag_idx;
+    std::vector<uint16_t> v_step;
     std::vector<i64> v_sorted;
     std::unordered_set<i64> base_val_set;
     std::unordered_map<i64, uint8_t> base_bp_map;
 
     std::vector<uint64_t> r1_vals;
     std::vector<uint32_t> r1_recipes;
+    std::vector<uint16_t> r1_max_step;
 
     static inline uint32_t pack_r1(uint8_t u, uint8_t v, uint8_t op, uint8_t bp, uint16_t fan) {
         return static_cast<uint32_t>(u) |
@@ -3051,6 +3275,33 @@ struct Engine1Context {
 
     inline int r1_bp(uint32_t r1_idx) const { return static_cast<int>((r1_recipes[r1_idx] >> 18) & 15U); }
     inline int r1_fan(uint32_t r1_idx) const { return static_cast<int>((r1_recipes[r1_idx] >> 22) & 1023U); }
+    inline uint16_t r2_max_step(uint32_t rec) const {
+        uint32_t r1i = rec & 0xFFFFFU;
+        uint8_t vi = static_cast<uint8_t>((rec >> 20) & 0xFFU);
+        return std::max(r1_max_step[r1i], v_step[vi]);
+    }
+    inline uint16_t e1_r3_max_step(const SharedGbWorkspace& ws, uint32_t r2i, uint8_t opv) const {
+        uint8_t vi = static_cast<uint8_t>(opv & 0x3FU);
+        return std::max(r2_max_step(ws.recipes[r2i]), v_step[vi]);
+    }
+    inline bool v_ok(uint8_t vi, const NodeBitset384& forb) const {
+        return !forb.test(static_cast<int>(v_dag_idx[vi]));
+    }
+    inline bool r1_ok(uint32_t r1i, const NodeBitset384& forb) const {
+        uint32_t rec = r1_recipes[r1i];
+        return !forb.test(static_cast<int>(v_dag_idx[rec & 0xFFU])) &&
+               !forb.test(static_cast<int>(v_dag_idx[(rec >> 8) & 0xFFU]));
+    }
+    inline bool r2_ok(uint32_t r2rec, const NodeBitset384& forb) const {
+        uint32_t r1i = r2rec & 0xFFFFFU;
+        uint8_t vi = static_cast<uint8_t>((r2rec >> 20) & 0xFFU);
+        return !forb.test(static_cast<int>(v_dag_idx[vi])) && r1_ok(r1i, forb);
+    }
+    inline bool e1_r3_ok(const SharedGbWorkspace& ws, size_t idx4, const NodeBitset384& forb) const {
+        uint32_t r2i = ws.r4_r3idx[idx4];
+        uint8_t vi = static_cast<uint8_t>(ws.r4_opv[idx4] & 0x3FU);
+        return !forb.test(static_cast<int>(v_dag_idx[vi])) && r2_ok(ws.recipes[r2i], forb);
+    }
     inline int r2_prio(uint32_t rec) const {
         uint32_t r1i = rec & 0xFFFFFU;
         uint8_t vi = static_cast<uint8_t>((rec >> 20) & 0xFFU);
@@ -3148,14 +3399,16 @@ struct Engine1Context {
 static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_base,
                                  const DagPressureProfile* pressure, i64 max_target,
                                  size_t r2_cap, size_t e1_r3_cap, int num_threads,
-                                 SharedGbWorkspace& ws, Engine1Context& e1) {
+                                 SharedGbWorkspace& ws, Engine1Context& e1,
+                                 bool prefer_earliest_step = false) {
     const int N = static_cast<int>(d_base.size());
     const int n_sv = static_cast<int>(p.starting_values.size());
     const i64 vl = p.value_limit;
 
     e1.v_vals.clear(); e1.v_bp.clear(); e1.v_fanout.clear();
+    e1.v_dag_idx.clear(); e1.v_step.clear();
     e1.base_val_set.clear(); e1.base_bp_map.clear();
-    e1.r1_vals.clear(); e1.r1_recipes.clear();
+    e1.r1_vals.clear(); e1.r1_recipes.clear(); e1.r1_max_step.clear();
     ws.table_size = 0;
     ws.r4_size = 0;
 
@@ -3181,20 +3434,52 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
         if (e1.base_val_set.insert(v).second) {
             e1.base_bp_map[v] = bp;
             int bp_prio = (bp == 0) ? 600000 : ((bp == 1) ? 350000 : ((bp == 2) ? 120000 : 0));
-            int prio = (u < n_sv) ? 1000000 : (bp_prio + fanout[u] * 256);
+            int prio = 0;
+            if (prefer_earliest_step) {
+                // Keep starting values first, then earliest/high-fanout nodes so nv_core (0..63) has earliest deps!
+                prio = (u < n_sv) ? 2000000 : (1000000 - u * 16 + fanout[u] * 128 + (bp == 0 ? 64 : 0));
+            } else {
+                prio = (u < n_sv) ? 1000000 : (bp_prio + fanout[u] * 256);
+            }
             cands.push_back(NodeCand{prio, u, bp, fanout[u], v});
         }
     }
-    std::sort(cands.begin(), cands.end(), [](const NodeCand& a, const NodeCand& b) {
-        if (a.prio != b.prio) return a.prio > b.prio;
-        return a.idx < b.idx;
-    });
-    const size_t nv = std::min<size_t>(cands.size(), Engine1Context::MAX_VLP);
+    if (prefer_earliest_step) {
+        // Partition: first 64 earliest/highest-fanout for E1_R3 core, plus broad coverage up to 255!
+        std::sort(cands.begin(), cands.end(), [](const NodeCand& a, const NodeCand& b) {
+            if (a.prio != b.prio) return a.prio > b.prio;
+            return a.idx < b.idx;
+        });
+        if (cands.size() > Engine1Context::MAX_VLP_CORE) {
+            // Keep top 192 by priority (all sv + earliest/shared nodes) + 63 strided from remainder (late non-desc!)
+            std::vector<NodeCand> picked;
+            picked.reserve(Engine1Context::MAX_VLP_CORE);
+            const size_t head_k = 192;
+            for (size_t i = 0; i < head_k; ++i) picked.push_back(cands[i]);
+            const size_t rem_n = cands.size() - head_k;
+            const size_t tail_k = Engine1Context::MAX_VLP_CORE - head_k;
+            for (size_t i = 0; i < tail_k; ++i) {
+                picked.push_back(cands[head_k + (i * rem_n) / tail_k]);
+            }
+            cands.swap(picked);
+        }
+    } else {
+        std::sort(cands.begin(), cands.end(), [](const NodeCand& a, const NodeCand& b) {
+            if (a.prio != b.prio) return a.prio > b.prio;
+            return a.idx < b.idx;
+        });
+    }
+    const size_t max_v_lim = prefer_earliest_step ? Engine1Context::MAX_VLP_CORE : Engine1Context::MAX_VLP;
+    const size_t nv = std::min<size_t>(cands.size(), max_v_lim);
     e1.v_vals.reserve(nv); e1.v_bp.reserve(nv); e1.v_fanout.reserve(nv);
+    e1.v_dag_idx.reserve(nv); e1.v_step.reserve(nv);
     for (size_t i = 0; i < nv; ++i) {
         e1.v_vals.push_back(cands[i].val);
         e1.v_bp.push_back(cands[i].bp);
         e1.v_fanout.push_back(cands[i].fan);
+        e1.v_dag_idx.push_back(static_cast<uint16_t>(cands[i].idx));
+        e1.v_step.push_back(cands[i].idx < n_sv ? static_cast<uint16_t>(0)
+                                                : static_cast<uint16_t>(cands[i].idx));
     }
     e1.v_sorted = e1.v_vals;
     std::sort(e1.v_sorted.begin(), e1.v_sorted.end());
@@ -3207,17 +3492,19 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
         ws.map_e1.insert_if_absent(uv, static_cast<uint32_t>(i));
     }
 
-    struct R1Tmp { uint64_t val; uint32_t rec; int score; };
+    struct R1Tmp { uint64_t val; uint32_t rec; uint16_t mstep; int score; };
     std::vector<R1Tmp> r1_raw;
-    r1_raw.reserve(std::min<size_t>(nv * nv * 3 + 64, 150000));
+    r1_raw.reserve(std::min<size_t>(nv * nv * 3 + 64, 220000));
     auto try_add_r1 = [&](i64 val, uint8_t u, uint8_t v, uint8_t op) {
         uint32_t dummy = 0;
-        if (ws.bloom_e1.may_have(static_cast<u64>(val)) && ws.map_e1.find(static_cast<u64>(val), dummy)) return;
+        if (!prefer_earliest_step && ws.bloom_e1.may_have(static_cast<u64>(val)) &&
+            ws.map_e1.find(static_cast<u64>(val), dummy)) return;
         uint8_t bp = static_cast<uint8_t>(std::min<int>(15, e1.v_bp[u] + e1.v_bp[v]));
         uint16_t fan = static_cast<uint16_t>(std::min<int>(1023, e1.v_fanout[u] + e1.v_fanout[v]));
         uint32_t rec = Engine1Context::pack_r1(u, v, op, bp, fan);
+        uint16_t ms = std::max(e1.v_step[u], e1.v_step[v]);
         int sc = static_cast<int>(bp) * 2048 - static_cast<int>(fan);
-        r1_raw.push_back(R1Tmp{static_cast<uint64_t>(val), rec, sc});
+        r1_raw.push_back(R1Tmp{static_cast<uint64_t>(val), rec, ms, sc});
     };
     for (size_t i = 0; i < nv; ++i) {
         i64 a = e1.v_vals[i], out = 0;
@@ -3236,11 +3523,20 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
             if (a > 1 && (b % a) == 0) try_add_r1(b / a, uj, ui, OP_DIV);
         }
     }
-    std::sort(r1_raw.begin(), r1_raw.end(), [](const R1Tmp& x, const R1Tmp& y) {
-        if (x.val != y.val) return x.val < y.val;
-        if (x.score != y.score) return x.score < y.score;
-        return x.rec < y.rec;
-    });
+    if (prefer_earliest_step) {
+        std::sort(r1_raw.begin(), r1_raw.end(), [](const R1Tmp& x, const R1Tmp& y) {
+            if (x.val != y.val) return x.val < y.val;
+            if (x.mstep != y.mstep) return x.mstep < y.mstep;
+            if (x.score != y.score) return x.score < y.score;
+            return x.rec < y.rec;
+        });
+    } else {
+        std::sort(r1_raw.begin(), r1_raw.end(), [](const R1Tmp& x, const R1Tmp& y) {
+            if (x.val != y.val) return x.val < y.val;
+            if (x.score != y.score) return x.score < y.score;
+            return x.rec < y.rec;
+        });
+    }
     size_t r1_u = 0;
     for (size_t k = 0; k < r1_raw.size(); ++k) {
         if (k > 0 && r1_raw[k].val == r1_raw[k - 1].val) continue;
@@ -3248,13 +3544,16 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
     }
     r1_raw.resize(r1_u);
 
-    const size_t keep_r1 = std::min(r1_u, Engine1Context::MAX_R1);
-    e1.r1_vals.reserve(keep_r1); e1.r1_recipes.reserve(keep_r1);
+    const size_t r1_lim = prefer_earliest_step ? std::min<size_t>(Engine1Context::MAX_R1, 90000ULL)
+                                               : Engine1Context::MAX_R1;
+    const size_t keep_r1 = std::min(r1_u, r1_lim);
+    e1.r1_vals.reserve(keep_r1); e1.r1_recipes.reserve(keep_r1); e1.r1_max_step.reserve(keep_r1);
     for (size_t k = 0; k < keep_r1; ++k) {
         size_t idx = (keep_r1 == r1_u) ? k : ((k * r1_u) / keep_r1);
         uint32_t r1_id = static_cast<uint32_t>(e1.r1_vals.size());
         e1.r1_vals.push_back(r1_raw[idx].val);
         e1.r1_recipes.push_back(r1_raw[idx].rec);
+        e1.r1_max_step.push_back(r1_raw[idx].mstep);
         ws.bloom_e1.add(r1_raw[idx].val);
         ws.map_e1.insert_if_absent(r1_raw[idx].val, 0x80000000U | r1_id);
     }
@@ -3449,14 +3748,29 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
                 size_t j = i + 1;
                 uint32_t best_rec = br[i];
                 if (j < n && bv[j] == bv[i]) {
-                    int best_p = e1.r2_prio(best_rec);
-                    while (j < n && bv[j] == bv[i]) {
-                        int p_j = e1.r2_prio(br[j]);
-                        if (p_j < best_p || (p_j == best_p && br[j] < best_rec)) {
-                            best_p = p_j;
-                            best_rec = br[j];
+                    if (prefer_earliest_step) {
+                        uint16_t best_ms = e1.r2_max_step(best_rec);
+                        int best_p = e1.r2_prio(best_rec);
+                        while (j < n && bv[j] == bv[i]) {
+                            uint16_t ms_j = e1.r2_max_step(br[j]);
+                            int p_j = e1.r2_prio(br[j]);
+                            if (ms_j < best_ms || (ms_j == best_ms && (p_j < best_p || (p_j == best_p && br[j] < best_rec)))) {
+                                best_ms = ms_j;
+                                best_p = p_j;
+                                best_rec = br[j];
+                            }
+                            ++j;
                         }
-                        ++j;
+                    } else {
+                        int best_p = e1.r2_prio(best_rec);
+                        while (j < n && bv[j] == bv[i]) {
+                            int p_j = e1.r2_prio(br[j]);
+                            if (p_j < best_p || (p_j == best_p && br[j] < best_rec)) {
+                                best_p = p_j;
+                                best_rec = br[j];
+                            }
+                            ++j;
+                        }
                     }
                 }
                 bv[dst] = bv[i];
@@ -3483,7 +3797,7 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
 
     // Optional Stratified E1_R3 = E1_R2_strat op V_core (reusing ws.r4_* buffer at 0 extra RAM!)
     if (e1_r3_cap > 0 && ws.table_size > 0) {
-        const size_t nv_core = std::min<size_t>(nv, 45);
+        const size_t nv_core = std::min<size_t>(nv, prefer_earliest_step ? 64ULL : 45ULL);
         const size_t want_seeds = std::max<size_t>(
             1024ULL, static_cast<size_t>(static_cast<double>(e1_r3_cap) / std::max(1.0, static_cast<double>(nv_core) * 1.4)));
         std::vector<uint32_t> seed_idx;
@@ -3670,11 +3984,25 @@ static bool build_engine1_tables(const Puzzle& p, const std::vector<DagNode>& d_
                         size_t j = i + 1;
                         uint32_t best_r = br[i];
                         uint8_t best_b = bb[i];
-                        while (j < n && bv[j] == bv[i]) {
-                            if (br[j] < best_r || (br[j] == best_r && bb[j] < best_b)) {
-                                best_r = br[j]; best_b = bb[j];
+                        if (prefer_earliest_step && j < n && bv[j] == bv[i]) {
+                            uint16_t best_ms = e1.e1_r3_max_step(ws, best_r, best_b);
+                            while (j < n && bv[j] == bv[i]) {
+                                uint16_t ms_j = e1.e1_r3_max_step(ws, br[j], bb[j]);
+                                if (ms_j < best_ms ||
+                                    (ms_j == best_ms && (br[j] < best_r || (br[j] == best_r && bb[j] < best_b)))) {
+                                    best_ms = ms_j;
+                                    best_r = br[j];
+                                    best_b = bb[j];
+                                }
+                                ++j;
                             }
-                            ++j;
+                        } else {
+                            while (j < n && bv[j] == bv[i]) {
+                                if (br[j] < best_r || (br[j] == best_r && bb[j] < best_b)) {
+                                    best_r = br[j]; best_b = bb[j];
+                                }
+                                ++j;
+                            }
                         }
                         bv[dst] = bv[i]; br[dst] = best_r; bb[dst] = best_b;
                         ++dst;
@@ -3706,7 +4034,8 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
                              const SharedGbWorkspace& ws, const Engine1Context& e1,
                              int num_threads, int max_div_transforms,
                              std::chrono::steady_clock::time_point deadline,
-                             std::vector<std::vector<DagChainCand>>& topk_out) {
+                             std::vector<std::vector<DagChainCand>>& topk_out,
+                             bool enable_bal_r2r2 = true) {
     const size_t NT = targets.size();
     const i64 vl = p.value_limit;
     const i128 vl128 = static_cast<i128>(vl);
@@ -3723,7 +4052,8 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
 
     static constexpr size_t K_KEEP = 6;
     auto insert_topk = [&](std::vector<DagChainCand>& vec, int budget, int cost,
-                           int bp_sc, std::vector<RepairStep>&& steps) {
+                           int bp_sc, std::vector<RepairStep>&& steps,
+                           bool is_bal_r2r2 = false) {
         if (cost > budget) return;
         for (const auto& ex : vec) {
             if (ex.cost == cost && ex.steps.size() == steps.size()) {
@@ -3734,7 +4064,7 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
                 if (same) return;
             }
         }
-        vec.push_back(DagChainCand{cost, bp_sc, false, std::move(steps)});
+        vec.push_back(DagChainCand{cost, bp_sc, false, is_bal_r2r2, std::move(steps)});
         if (vec.size() > K_KEEP) {
             std::sort(vec.begin(), vec.end(), [](const DagChainCand& a, const DagChainCand& b) {
                 if (a.cost != b.cost) return a.cost < b.cost;
@@ -3760,12 +4090,12 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
     };
 
     auto commit_raw = [&](std::vector<DagChainCand>& local, i64 T, int budget,
-                          const std::vector<RepairStep>& raw) {
+                          const std::vector<RepairStep>& raw, bool is_bal_r2r2 = false) {
         std::vector<RepairStep> clean;
         int c = finalize_and_verify_chain(e1.base_val_set, T, vl, raw, clean);
         if (c <= budget) {
             int bp = e1.chain_bp_score(clean);
-            insert_topk(local, budget, c, bp, std::move(clean));
+            insert_topk(local, budget, c, bp, std::move(clean), is_bal_r2r2);
         }
     };
 
@@ -4145,6 +4475,8 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
 
         auto record_hit = [&](size_t ia, size_t ib, uint8_t mid_op, i64 mid_v,
                               bool has_rem, i64 rem_v, uint32_t rem_tag, bool rem_add) {
+            const bool is_exact_bal = (!has_rem && d == 1);
+            if (is_exact_bal && !enable_bal_r2r2) return;
             raw.clear();
             e1.emit_r2(S[ia], R2[ia], raw);
             if (ib != ia) e1.emit_r2(S[ib], R2[ib], raw);
@@ -4154,7 +4486,7 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
                 raw.push_back(RepairStep{X, mid_v, rem_v, rem_add ? OP_ADD : OP_SUB});
             }
             if (d > 1) raw.push_back(RepairStep{T, X, d, OP_DIV});
-            commit_raw(loc, T, eb, raw);
+            commit_raw(loc, T, eb, raw, is_exact_bal);
         };
         auto check_crossing = [&](size_t ia, size_t ib, uint8_t mid_op, i128 mv128) {
             if (mv128 < 1 || mv128 > vl128) return;
@@ -4235,7 +4567,1091 @@ static void run_engine1_mitm(const Puzzle& p, const std::vector<i64>& targets,
 
     for (size_t ji = 0; ji < mjobs.size(); ++ji) {
         size_t ti = mjobs[ji].ti;
-        for (auto& c : mres[ji]) insert_topk(topk_out[ti], budgets[ti], c.cost, c.bp_score, std::move(c.steps));
+        for (auto& c : mres[ji]) {
+            insert_topk(topk_out[ti], budgets[ti], c.cost, c.bp_score, std::move(c.steps), c.used_bal_r2r2);
+        }
+    }
+}
+
+// ============================================================================
+// 7.5. Engine v3: Internal 1-Exit Shared-Core Cone MITM (`core_1exit`),
+//      Balanced (2+2) 5-Op MITM (`bal_r2r2`), & Collision-Free Mini-R_2 Fallback
+// ============================================================================
+
+struct CoreRankedCand {
+    int cost = INF_INT;
+    int dead_before_peak_pulls = 0;
+    int max_span_ext = 0;
+    int bp_score = 0;
+    bool from_bal_r2r2 = false;
+    std::vector<RepairStep> steps;
+};
+
+static void score_steps_register_pressure(const DagPressureProfile& press, int n_sv,
+                                          int anchor_step,
+                                          const std::unordered_set<i64>& base_vals,
+                                          const std::vector<RepairStep>& steps,
+                                          int& dead_pulls_out, int& max_span_out) {
+    dead_pulls_out = 0;
+    max_span_out = 0;
+    if (!press.valid || press.pos_of.empty() || anchor_step < 0) return;
+
+    std::unordered_set<i64> checked;
+    auto check_val = [&](i64 v) {
+        if (!base_vals.count(v) || !checked.insert(v).second) return;
+        auto it = press.val_to_node.find(v);
+        if (it == press.val_to_node.end()) return;
+        int w = it->second;
+        if (w < n_sv || w >= static_cast<int>(press.last_use.size())) return;
+        int lu = press.last_use[w];
+        if (lu < 0) lu = press.pos_of[w];
+        if (lu >= 0 && anchor_step > lu) {
+            int ext = anchor_step - lu;
+            if (ext > max_span_out) max_span_out = ext;
+            if (press.peak_lo >= 0 && lu < press.peak_lo && anchor_step >= press.peak_lo) {
+                ++dead_pulls_out;
+            }
+        }
+    };
+    for (const auto& st : steps) {
+        check_val(st.a);
+        check_val(st.b);
+    }
+}
+
+// Extract compact deduplicated R_2_probe slice (<= 16,384 entries) prioritizing:
+//   - smallest max_operand_step, smallest |val|, diverse parent pairs, and bit-length spread
+// Returned indices are sorted by ws.vals[idx] for fast galloping two-pointer scans!
+static std::vector<uint32_t> extract_r2_probe_slice(const SharedGbWorkspace& ws,
+                                                    const Engine1Context& e1,
+                                                    i64 max_target,
+                                                    size_t limit = 16384ULL) {
+    std::vector<uint32_t> out;
+    const size_t N2 = ws.table_size;
+    if (N2 == 0) return out;
+    if (N2 <= limit) {
+        out.resize(N2);
+        std::iota(out.begin(), out.end(), 0U);
+        return out;
+    }
+
+    const uint64_t* S = ws.vals.data();
+    const uint32_t* R2 = ws.recipes.data();
+    std::vector<uint8_t> picked(N2, 0);
+    out.reserve(limit);
+
+    auto parent_sig = [&](uint32_t rec) -> u64 {
+        uint32_t r1i = rec & 0xFFFFFU;
+        uint32_t r1rec = e1.r1_recipes[r1i];
+        uint32_t u = r1rec & 0xFFU;
+        uint32_t v = (r1rec >> 8) & 0xFFU;
+        uint32_t vi = (rec >> 20) & 0xFFU;
+        return (static_cast<u64>(u) << 16) | (static_cast<u64>(v) << 8) | static_cast<u64>(vi);
+    };
+
+    // Quota 1 (4,096): smallest |val| (includes all r2p <= 32 for exact T * r2p div probes!)
+    const size_t q_small = std::min<size_t>(4096ULL, limit / 4ULL);
+    std::unordered_map<u64, uint16_t> sig_cnt;
+    sig_cnt.reserve(limit * 2);
+    for (size_t i = 0; i < N2 && out.size() < q_small; ++i) {
+        if (S[i] <= 64ULL || sig_cnt[parent_sig(R2[i])] < 4U) {
+            picked[i] = 1;
+            out.push_back(static_cast<uint32_t>(i));
+            ++sig_cnt[parent_sig(R2[i])];
+        }
+    }
+
+    // Quota 2 (6,144): smallest max_operand_step globally with diverse parent pairs
+    const size_t q_early_target = out.size() + std::min<size_t>(6144ULL, (limit * 3ULL) / 8ULL);
+    const size_t sample_n = std::min<size_t>(N2, 196608ULL);
+    struct StepCand { uint16_t ms; uint8_t bl; uint32_t idx; };
+    std::vector<StepCand> scands;
+    scands.reserve(sample_n);
+    for (size_t k = 0; k < sample_n; ++k) {
+        size_t idx = (k * N2) / sample_n;
+        if (picked[idx]) continue;
+        scands.push_back(StepCand{e1.r2_max_step(R2[idx]),
+                                  static_cast<uint8_t>(bitlen64(static_cast<i64>(S[idx]))),
+                                  static_cast<uint32_t>(idx)});
+    }
+    const size_t need_early = std::min(scands.size(), (q_early_target - out.size()) * 3ULL);
+    if (need_early < scands.size()) {
+        std::nth_element(scands.begin(), scands.begin() + need_early, scands.end(),
+                         [](const StepCand& a, const StepCand& b) {
+                             if (a.ms != b.ms) return a.ms < b.ms;
+                             if (a.bl != b.bl) return a.bl < b.bl;
+                             return a.idx < b.idx;
+                         });
+        scands.resize(need_early);
+    }
+    std::sort(scands.begin(), scands.end(), [](const StepCand& a, const StepCand& b) {
+        if (a.ms != b.ms) return a.ms < b.ms;
+        if (a.bl != b.bl) return a.bl < b.bl;
+        return a.idx < b.idx;
+    });
+    for (const auto& sc : scands) {
+        if (out.size() >= q_early_target) break;
+        u64 ps = parent_sig(R2[sc.idx]);
+        if (sig_cnt[ps] < 3U) {
+            picked[sc.idx] = 1;
+            out.push_back(sc.idx);
+            ++sig_cnt[ps];
+        }
+    }
+
+    // Quota 3 (remaining up to limit): stratified bit-length coverage (emphasizing half-bitlen & top-bitlen)
+    const int max_bl = std::max(8, bitlen64(max_target));
+    const int half_bl = (max_bl + 1) / 2;
+    size_t rem_slots = (limit > out.size()) ? (limit - out.size()) : 0ULL;
+    if (rem_slots > 0) {
+        // Focus half of remaining slots near half_bl (R2 * R2) and half across full S
+        size_t half_lo = static_cast<size_t>(
+            std::lower_bound(S, S + N2, (half_bl > 6) ? (1ULL << (half_bl - 6)) : 2ULL) - S);
+        size_t half_hi = static_cast<size_t>(
+            std::upper_bound(S, S + N2, (half_bl + 5 < 62) ? (1ULL << (half_bl + 5)) : ~0ULL) - S);
+        const size_t half_slots = (half_hi > half_lo + 64) ? (rem_slots / 2ULL) : 0ULL;
+        if (half_slots > 0) {
+            size_t span = half_hi - half_lo;
+            for (size_t k = 0; k < half_slots && out.size() < limit; ++k) {
+                size_t win_lo = half_lo + (k * span) / half_slots;
+                size_t win_hi = std::min(half_hi, win_lo + std::max<size_t>(1ULL, std::min<size_t>(16ULL, span / half_slots)));
+                uint32_t best_i = static_cast<uint32_t>(win_lo);
+                uint16_t best_ms = 65535U;
+                bool found = false;
+                for (size_t p = win_lo; p < win_hi; ++p) {
+                    if (picked[p]) continue;
+                    uint16_t ms = e1.r2_max_step(R2[p]);
+                    if (!found || ms < best_ms) { best_ms = ms; best_i = static_cast<uint32_t>(p); found = true; }
+                }
+                if (found) { picked[best_i] = 1; out.push_back(best_i); }
+            }
+        }
+        size_t rem2 = (limit > out.size()) ? (limit - out.size()) : 0ULL;
+        if (rem2 > 0) {
+            for (size_t k = 0; k < rem2 && out.size() < limit; ++k) {
+                size_t win_lo = (k * N2) / rem2;
+                size_t win_hi = std::min(N2, win_lo + std::max<size_t>(1ULL, std::min<size_t>(16ULL, N2 / rem2)));
+                uint32_t best_i = static_cast<uint32_t>(win_lo);
+                uint16_t best_ms = 65535U;
+                bool found = false;
+                for (size_t p = win_lo; p < win_hi; ++p) {
+                    if (picked[p]) continue;
+                    uint16_t ms = e1.r2_max_step(R2[p]);
+                    if (!found || ms < best_ms) { best_ms = ms; best_i = static_cast<uint32_t>(p); found = true; }
+                }
+                if (found) { picked[best_i] = 1; out.push_back(best_i); }
+            }
+        }
+    }
+
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+static void insert_core_cand(std::vector<CoreRankedCand>& cands, int budget,
+                             const DagPressureProfile& press, int n_sv, int anchor_step,
+                             const std::unordered_set<i64>& base_vals,
+                             const Engine1Context& e1,
+                             int cost, bool from_bal,
+                             std::vector<RepairStep>&& steps) {
+    if (cost > budget || steps.empty()) return;
+    // Deduplicate by sorted step output values + ops
+    for (const auto& ex : cands) {
+        if (ex.cost == cost && ex.steps.size() == steps.size()) {
+            bool same = true;
+            for (size_t k = 0; k < steps.size(); ++k) {
+                if (ex.steps[k].val != steps[k].val || ex.steps[k].op != steps[k].op) {
+                    same = false;
+                    break;
+                }
+            }
+            if (same) return;
+        }
+    }
+    int dp = 0, mspan = 0;
+    score_steps_register_pressure(press, n_sv, anchor_step, base_vals, steps, dp, mspan);
+    int bp = e1.chain_bp_score(steps);
+    cands.push_back(CoreRankedCand{cost, dp, mspan, bp, from_bal, std::move(steps)});
+    static constexpr size_t MAX_KEEP_CONE = 12;
+    if (cands.size() > MAX_KEEP_CONE) {
+        std::sort(cands.begin(), cands.end(), [](const CoreRankedCand& a, const CoreRankedCand& b) {
+            if (a.cost != b.cost) return a.cost < b.cost;
+            if (a.dead_before_peak_pulls != b.dead_before_peak_pulls) return a.dead_before_peak_pulls < b.dead_before_peak_pulls;
+            if (a.max_span_ext != b.max_span_ext) return a.max_span_ext < b.max_span_ext;
+            return a.bp_score < b.bp_score;
+        });
+        cands.resize(MAX_KEEP_CONE);
+    }
+}
+
+// Balanced (2+2) 5-Op MITM Probe: R_2_probe op R_2 == T
+// Probes: T - r2p, T + r2p, r2p - T, exact T / r2p (r2p >= 2 && T % r2p == 0),
+//         exact T * r2p (2 <= r2p <= 32 && T * r2p <= vl), and r2p / T (r2p % T == 0 && r2p/T <= 32).
+static void probe_bal_r2r2_against_r2(i64 T, i64 vl,
+                                      const SharedGbWorkspace& ws,
+                                      const Engine1Context& e1,
+                                      const std::vector<uint32_t>& r2_probe_idx,
+                                      const NodeBitset384* forb,
+                                      const std::unordered_set<i64>& base_vals,
+                                      const DagPressureProfile& press, int n_sv, int anchor_step,
+                                      int budget,
+                                      std::chrono::steady_clock::time_point deadline,
+                                      std::vector<CoreRankedCand>& out_cands) {
+    const size_t N2 = ws.table_size;
+    const size_t NP = r2_probe_idx.size();
+    if (N2 == 0 || NP == 0 || budget < 4) return;
+
+    const uint64_t* S = ws.vals.data();
+    const uint32_t* R2 = ws.recipes.data();
+    const i128 vl128 = static_cast<i128>(vl);
+    const uint64_t uT = static_cast<uint64_t>(T);
+
+    // Filter r2_probe_idx once for this target/cone using O(1) forbidden mask
+    std::vector<uint32_t> safe_p;
+    safe_p.reserve(NP);
+    for (uint32_t idx : r2_probe_idx) {
+        if (!forb || e1.r2_ok(R2[idx], *forb)) safe_p.push_back(idx);
+    }
+    const size_t NS = safe_p.size();
+    if (NS == 0) return;
+
+    std::vector<RepairStep> raw;
+    raw.reserve(8);
+    int hits = 0;
+    static constexpr int MAX_BAL_HITS = 8;
+
+    auto record_pair = [&](uint32_t ia, uint32_t ib, uint8_t op, bool a_first) {
+        if (forb && !e1.r2_ok(R2[ib], *forb)) return;
+        raw.clear();
+        e1.emit_r2(S[ia], R2[ia], raw);
+        if (ib != ia) e1.emit_r2(S[ib], R2[ib], raw);
+        i64 lhs = a_first ? static_cast<i64>(S[ia]) : static_cast<i64>(S[ib]);
+        i64 rhs = a_first ? static_cast<i64>(S[ib]) : static_cast<i64>(S[ia]);
+        raw.push_back(RepairStep{T, lhs, rhs, op});
+        std::vector<RepairStep> clean;
+        int c = finalize_and_verify_chain(base_vals, T, vl, raw, clean);
+        if (c <= budget) {
+            insert_core_cand(out_cands, budget, press, n_sv, anchor_step, base_vals, e1,
+                             c, true, std::move(clean));
+            ++hits;
+        }
+    };
+
+    // 1) T - r2p (OP_ADD: r2p + r2 == T) — galloping two-pointer (safe_p asc, j desc)
+    {
+        size_t j = static_cast<size_t>(std::upper_bound(S, S + N2, uT) - S);
+        if (j >= N2) j = N2 - 1;
+        for (size_t k = 0; k < NS && hits < MAX_BAL_HITS; ++k) {
+            if ((k & 4095ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+            uint32_t pi = safe_p[k];
+            uint64_t r2p = S[pi];
+            if (r2p >= uT) break;
+            uint64_t want = uT - r2p;
+            if (j >= 1024 && S[j - 1024] > want) {
+                j = static_cast<size_t>(std::upper_bound(S, S + j + 1, want) - S);
+                if (j > 0) --j;
+            } else {
+                while (j > 0 && S[j] > want) --j;
+            }
+            if (S[j] == want) record_pair(pi, static_cast<uint32_t>(j), OP_ADD, true);
+        }
+    }
+
+    // 2) T + r2p (OP_SUB: r2 - r2p == T) — galloping two-pointer (safe_p asc, j asc)
+    {
+        size_t j = static_cast<size_t>(std::lower_bound(S, S + N2, uT + S[safe_p[0]]) - S);
+        for (size_t k = 0; k < NS && j < N2 && hits < MAX_BAL_HITS; ++k) {
+            if ((k & 4095ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+            uint32_t pi = safe_p[k];
+            i128 want128 = static_cast<i128>(T) + static_cast<i128>(S[pi]);
+            if (want128 > vl128) break;
+            uint64_t want = static_cast<uint64_t>(want128);
+            if (j + 1024 < N2 && S[j + 1024] < want) {
+                j = static_cast<size_t>(std::lower_bound(S + j, S + N2, want) - S);
+            } else {
+                while (j < N2 && S[j] < want) ++j;
+            }
+            if (j < N2 && S[j] == want) record_pair(pi, static_cast<uint32_t>(j), OP_SUB, false);
+        }
+    }
+
+    // 3) r2p - T (OP_SUB: r2p - r2 == T) — galloping two-pointer (safe_p > T asc, j asc)
+    {
+        size_t k0 = 0;
+        {
+            // binary search first k with S[safe_p[k]] > uT
+            size_t lo = 0, hi = NS;
+            while (lo < hi) {
+                size_t mid = lo + ((hi - lo) >> 1);
+                if (S[safe_p[mid]] <= uT) lo = mid + 1;
+                else hi = mid;
+            }
+            k0 = lo;
+        }
+        size_t j = 0;
+        for (size_t k = k0; k < NS && j < N2 && hits < MAX_BAL_HITS; ++k) {
+            if ((k & 4095ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+            uint32_t pi = safe_p[k];
+            uint64_t want = S[pi] - uT;
+            if (j + 1024 < N2 && S[j + 1024] < want) {
+                j = static_cast<size_t>(std::lower_bound(S + j, S + N2, want) - S);
+            } else {
+                while (j < N2 && S[j] < want) ++j;
+            }
+            if (j < N2 && S[j] == want) record_pair(pi, static_cast<uint32_t>(j), OP_SUB, true);
+        }
+    }
+
+    // 4) exact T / r2p (OP_MUL: r2p * r2 == T, r2p >= 2 && T % r2p == 0)
+    //    AND exact T * r2p (OP_DIV: r2 / r2p == T, 2 <= r2p <= 32 && T * r2p <= vl)
+    for (size_t k = 0; k < NS && hits < MAX_BAL_HITS; ++k) {
+        if ((k & 4095ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+        uint32_t pi = safe_p[k];
+        uint64_t r2p = S[pi];
+        if (r2p < 2ULL) continue;
+        if (r2p <= 32ULL) {
+            i128 prod = static_cast<i128>(T) * static_cast<i128>(r2p);
+            if (prod <= vl128) {
+                uint64_t want = static_cast<uint64_t>(prod);
+                const uint64_t* it = std::lower_bound(S, S + N2, want);
+                if (it != S + N2 && *it == want) {
+                    record_pair(pi, static_cast<uint32_t>(it - S), OP_DIV, false);
+                }
+            }
+        }
+        if (r2p < uT && (uT % r2p) == 0ULL) {
+            uint64_t q = uT / r2p;
+            const uint64_t* it = std::lower_bound(S, S + N2, q);
+            if (it != S + N2 && *it == q) {
+                record_pair(pi, static_cast<uint32_t>(it - S), OP_MUL, true);
+            }
+        } else if (r2p > uT && (r2p % uT) == 0ULL) {
+            uint64_t q = r2p / uT;
+            if (q >= 2ULL && q <= 32ULL) {
+                const uint64_t* it = std::lower_bound(S, S + N2, q);
+                if (it != S + N2 && *it == q) {
+                    record_pair(pi, static_cast<uint32_t>(it - S), OP_DIV, true);
+                }
+            }
+        }
+    }
+}
+
+// Probe a single internal 1-exit shared-core cone u against the ALREADY-BUILT shared R_1/R_2/E1_R3 tables!
+// Enforces exact O(1) forbidden_mask[u] validation on every leaf operand.
+static void probe_core_1exit_single_cone(const Puzzle& p,
+                                         const std::vector<DagNode>& dag,
+                                         const PostDomCone& cone,
+                                         const DagPressureProfile& press,
+                                         const SharedGbWorkspace& ws,
+                                         const Engine1Context& e1,
+                                         const std::vector<uint32_t>& r2_probe_idx,
+                                         bool enable_bal_r2r2,
+                                         std::chrono::steady_clock::time_point deadline,
+                                         std::vector<CoreRankedCand>& out_cands) {
+    out_cands.clear();
+    const i64 T = static_cast<i64>(dag[cone.u].val);
+    const i64 vl = p.value_limit;
+    const i128 vl128 = static_cast<i128>(vl);
+    const int n_sv = static_cast<int>(p.starting_values.size());
+    const int budget = cone.dom_gain;  // catches BOTH strict (< dom_gain) AND neutral (== dom_gain)!
+    const int anchor_step = (press.valid && cone.u < static_cast<int>(press.pos_of.size()))
+                                ? press.pos_of[cone.u]
+                                : -1;
+
+    const size_t N1 = e1.r1_vals.size();
+    const uint64_t* S1 = e1.r1_vals.data();
+    const size_t N2 = ws.table_size;
+    const uint64_t* S2 = ws.vals.data();
+    const uint32_t* R2 = ws.recipes.data();
+    const size_t N3 = ws.r4_size;
+    const uint64_t* S3 = ws.r4_vals.data();
+
+    // Collect all safe V values directly from cone.v_safe_ids (100% coverage of V_non_desc(u)!)
+    std::vector<i64> v_safe;
+    v_safe.reserve(cone.v_safe_ids.size());
+    for (int w : cone.v_safe_ids) v_safe.push_back(static_cast<i64>(dag[w].val));
+    std::sort(v_safe.begin(), v_safe.end());
+    v_safe.erase(std::unique(v_safe.begin(), v_safe.end()), v_safe.end());
+
+    std::vector<RepairStep> raw;
+    raw.reserve(10);
+    auto commit = [&](bool from_bal) {
+        std::vector<RepairStep> clean;
+        int c = finalize_and_verify_chain(cone.v_safe_vals, T, vl, raw, clean);
+        if (c > 0 && c <= budget) {
+            insert_core_cand(out_cands, budget, press, n_sv, anchor_step, cone.v_safe_vals,
+                             e1, c, from_bal, std::move(clean));
+        }
+    };
+
+    auto lookup_safe_r1 = [&](uint64_t want, uint32_t& r1i_out) -> bool {
+        if (N1 == 0) return false;
+        const uint64_t* it = std::lower_bound(S1, S1 + N1, want);
+        if (it == S1 + N1 || *it != want) return false;
+        uint32_t idx = static_cast<uint32_t>(it - S1);
+        if (!e1.r1_ok(idx, cone.forbidden_mask)) return false;
+        r1i_out = idx;
+        return true;
+    };
+
+    auto lookup_safe_r2 = [&](uint64_t want, uint32_t& r2rec_out) -> bool {
+        if (N2 == 0) return false;
+        const uint64_t* it = std::lower_bound(S2, S2 + N2, want);
+        if (it == S2 + N2 || *it != want) return false;
+        uint32_t rec = R2[static_cast<size_t>(it - S2)];
+        if (!e1.r2_ok(rec, cone.forbidden_mask)) return false;
+        r2rec_out = rec;
+        return true;
+    };
+
+    auto lookup_safe_r3 = [&](uint64_t want, size_t& idx3_out) -> bool {
+        if (N3 == 0) return false;
+        const uint64_t* it = std::lower_bound(S3, S3 + N3, want);
+        if (it == S3 + N3 || *it != want) return false;
+        size_t idx = static_cast<size_t>(it - S3);
+        if (!e1.e1_r3_ok(ws, idx, cone.forbidden_mask)) return false;
+        idx3_out = idx;
+        return true;
+    };
+
+    // 1. cost == 1: V_safe op V_safe
+    for (i64 v : v_safe) {
+        if (T > v && cone.v_safe_vals.count(T - v)) {
+            raw = {RepairStep{T, T - v, v, OP_ADD}}; commit(false);
+        }
+        if (static_cast<i128>(T) + v <= vl128 && cone.v_safe_vals.count(T + v)) {
+            raw = {RepairStep{T, T + v, v, OP_SUB}}; commit(false);
+        }
+        if (v > T && cone.v_safe_vals.count(v - T)) {
+            raw = {RepairStep{T, v, v - T, OP_SUB}}; commit(false);
+        }
+        if (v > 1 && (T % v) == 0 && cone.v_safe_vals.count(T / v)) {
+            raw = {RepairStep{T, T / v, v, OP_MUL}}; commit(false);
+        }
+        if (v > 1 && static_cast<i128>(T) * v <= vl128 && cone.v_safe_vals.count(T * v)) {
+            raw = {RepairStep{T, T * v, v, OP_DIV}}; commit(false);
+        }
+    }
+
+    // 2. cost == 2: direct T in R_2, and R_1 op V_safe
+    {
+        uint32_t r2rec = 0;
+        if (lookup_safe_r2(static_cast<uint64_t>(T), r2rec)) {
+            raw.clear(); e1.emit_r2(static_cast<uint64_t>(T), r2rec, raw); commit(false);
+        }
+        uint32_t r1i = 0;
+        for (i64 v : v_safe) {
+            if (T > v && lookup_safe_r1(static_cast<uint64_t>(T - v), r1i)) {
+                raw.clear(); e1.emit_r1(r1i, raw);
+                raw.push_back(RepairStep{T, T - v, v, OP_ADD}); commit(false);
+            }
+            if (static_cast<i128>(T) + v <= vl128 && lookup_safe_r1(static_cast<uint64_t>(T + v), r1i)) {
+                raw.clear(); e1.emit_r1(r1i, raw);
+                raw.push_back(RepairStep{T, T + v, v, OP_SUB}); commit(false);
+            }
+            if (v > T && lookup_safe_r1(static_cast<uint64_t>(v - T), r1i)) {
+                raw.clear(); e1.emit_r1(r1i, raw);
+                raw.push_back(RepairStep{T, v, v - T, OP_SUB}); commit(false);
+            }
+            if (v > 1 && (T % v) == 0 && lookup_safe_r1(static_cast<uint64_t>(T / v), r1i)) {
+                raw.clear(); e1.emit_r1(r1i, raw);
+                raw.push_back(RepairStep{T, T / v, v, OP_MUL}); commit(false);
+            }
+            if (v > 1 && static_cast<i128>(T) * v <= vl128 && lookup_safe_r1(static_cast<uint64_t>(T * v), r1i)) {
+                raw.clear(); e1.emit_r1(r1i, raw);
+                raw.push_back(RepairStep{T, T * v, v, OP_DIV}); commit(false);
+            }
+            if (v > T && (v % T) == 0 && lookup_safe_r1(static_cast<uint64_t>(v / T), r1i)) {
+                raw.clear(); e1.emit_r1(r1i, raw);
+                raw.push_back(RepairStep{T, v, v / T, OP_DIV}); commit(false);
+            }
+        }
+    }
+
+    if (std::chrono::steady_clock::now() >= deadline) return;
+
+    // 3. cost == 3: direct T in E1_R3, R_2 op V_safe, and R_1 op R_1
+    if (budget >= 3) {
+        size_t idx3 = 0;
+        if (lookup_safe_r3(static_cast<uint64_t>(T), idx3)) {
+            raw.clear();
+            if (e1.emit_e1_r3(ws, idx3, vl, raw)) commit(false);
+        }
+        uint32_t r2rec = 0;
+        for (i64 v : v_safe) {
+            if (T > v && lookup_safe_r2(static_cast<uint64_t>(T - v), r2rec)) {
+                raw.clear(); e1.emit_r2(static_cast<uint64_t>(T - v), r2rec, raw);
+                raw.push_back(RepairStep{T, T - v, v, OP_ADD}); commit(false);
+            }
+            if (static_cast<i128>(T) + v <= vl128 && lookup_safe_r2(static_cast<uint64_t>(T + v), r2rec)) {
+                raw.clear(); e1.emit_r2(static_cast<uint64_t>(T + v), r2rec, raw);
+                raw.push_back(RepairStep{T, T + v, v, OP_SUB}); commit(false);
+            }
+            if (v > T && lookup_safe_r2(static_cast<uint64_t>(v - T), r2rec)) {
+                raw.clear(); e1.emit_r2(static_cast<uint64_t>(v - T), r2rec, raw);
+                raw.push_back(RepairStep{T, v, v - T, OP_SUB}); commit(false);
+            }
+            if (v > 1 && (T % v) == 0 && lookup_safe_r2(static_cast<uint64_t>(T / v), r2rec)) {
+                raw.clear(); e1.emit_r2(static_cast<uint64_t>(T / v), r2rec, raw);
+                raw.push_back(RepairStep{T, T / v, v, OP_MUL}); commit(false);
+            }
+            if (v > 1 && static_cast<i128>(T) * v <= vl128 && lookup_safe_r2(static_cast<uint64_t>(T * v), r2rec)) {
+                raw.clear(); e1.emit_r2(static_cast<uint64_t>(T * v), r2rec, raw);
+                raw.push_back(RepairStep{T, T * v, v, OP_DIV}); commit(false);
+            }
+            if (v > T && (v % T) == 0 && lookup_safe_r2(static_cast<uint64_t>(v / T), r2rec)) {
+                raw.clear(); e1.emit_r2(static_cast<uint64_t>(v / T), r2rec, raw);
+                raw.push_back(RepairStep{T, v, v / T, OP_DIV}); commit(false);
+            }
+        }
+    }
+
+    // Collect valid safe R_1 indices once for R_1 op R_1, R_2 op R_1, and E1_R3 op R_1!
+    std::vector<uint32_t> safe_r1;
+    if (N1 > 0 && budget >= 3) {
+        safe_r1.reserve(N1);
+        for (size_t i = 0; i < N1; ++i) {
+            if (e1.r1_ok(static_cast<uint32_t>(i), cone.forbidden_mask)) {
+                safe_r1.push_back(static_cast<uint32_t>(i));
+            }
+        }
+    }
+    const size_t NR1S = safe_r1.size();
+
+    // R_1 op R_1 (cost == 3)
+    if (NR1S > 0 && budget >= 3) {
+        const uint64_t uT = static_cast<uint64_t>(T);
+        const uint64_t rt = static_cast<uint64_t>(exact_isqrt(T));
+        // MUL
+        size_t j = NR1S - 1;
+        for (size_t i = 0; i < NR1S; ++i) {
+            uint64_t a = S1[safe_r1[i]];
+            if (a > rt) break;
+            if (a < 2ULL || (uT % a) != 0ULL) continue;
+            uint64_t q = uT / a;
+            while (j > i && S1[safe_r1[j]] > q) --j;
+            if (S1[safe_r1[j]] == q) {
+                raw.clear();
+                e1.emit_r1(safe_r1[i], raw);
+                if (j != i) e1.emit_r1(safe_r1[j], raw);
+                raw.push_back(RepairStep{T, static_cast<i64>(a), static_cast<i64>(q), OP_MUL});
+                commit(false);
+            }
+        }
+        // ADD
+        j = NR1S - 1;
+        for (size_t i = 0; i < NR1S; ++i) {
+            uint64_t a = S1[safe_r1[i]];
+            if (a > uT / 2ULL) break;
+            uint64_t want = uT - a;
+            while (j > i && S1[safe_r1[j]] > want) --j;
+            if (S1[safe_r1[j]] == want) {
+                raw.clear();
+                e1.emit_r1(safe_r1[i], raw);
+                if (j != i) e1.emit_r1(safe_r1[j], raw);
+                raw.push_back(RepairStep{T, static_cast<i64>(a), static_cast<i64>(want), OP_ADD});
+                commit(false);
+            }
+        }
+        // SUB (S1[j] - S1[i] == T)
+        j = 0;
+        for (size_t i = 0; i < NR1S; ++i) {
+            i128 want128 = static_cast<i128>(S1[safe_r1[i]]) + T;
+            if (want128 > vl128) break;
+            uint64_t want = static_cast<uint64_t>(want128);
+            while (j < NR1S && S1[safe_r1[j]] < want) ++j;
+            if (j < NR1S && S1[safe_r1[j]] == want) {
+                raw.clear();
+                e1.emit_r1(safe_r1[j], raw);
+                e1.emit_r1(safe_r1[i], raw);
+                raw.push_back(RepairStep{T, static_cast<i64>(want), static_cast<i64>(S1[safe_r1[i]]), OP_SUB});
+                commit(false);
+            }
+        }
+    }
+
+    if (std::chrono::steady_clock::now() >= deadline) return;
+
+    // 4. cost == 4: E1_R3 op V_safe, and R_2 op R_1
+    if (budget >= 4) {
+        // E1_R3 op V_safe
+        if (N3 > 0) {
+            size_t idx3 = 0;
+            for (i64 v : v_safe) {
+                if (T > v && lookup_safe_r3(static_cast<uint64_t>(T - v), idx3)) {
+                    raw.clear();
+                    if (e1.emit_e1_r3(ws, idx3, vl, raw)) { raw.push_back(RepairStep{T, T - v, v, OP_ADD}); commit(false); }
+                }
+                if (static_cast<i128>(T) + v <= vl128 && lookup_safe_r3(static_cast<uint64_t>(T + v), idx3)) {
+                    raw.clear();
+                    if (e1.emit_e1_r3(ws, idx3, vl, raw)) { raw.push_back(RepairStep{T, T + v, v, OP_SUB}); commit(false); }
+                }
+                if (v > T && lookup_safe_r3(static_cast<uint64_t>(v - T), idx3)) {
+                    raw.clear();
+                    if (e1.emit_e1_r3(ws, idx3, vl, raw)) { raw.push_back(RepairStep{T, v, v - T, OP_SUB}); commit(false); }
+                }
+                if (v > 1 && (T % v) == 0 && lookup_safe_r3(static_cast<uint64_t>(T / v), idx3)) {
+                    raw.clear();
+                    if (e1.emit_e1_r3(ws, idx3, vl, raw)) { raw.push_back(RepairStep{T, T / v, v, OP_MUL}); commit(false); }
+                }
+                if (v > 1 && static_cast<i128>(T) * v <= vl128 && lookup_safe_r3(static_cast<uint64_t>(T * v), idx3)) {
+                    raw.clear();
+                    if (e1.emit_e1_r3(ws, idx3, vl, raw)) { raw.push_back(RepairStep{T, T * v, v, OP_DIV}); commit(false); }
+                }
+            }
+        }
+
+        // R_2 op R_1 (galloping two-pointer over safe_r1 and S2!)
+        if (N2 > 0 && NR1S > 0) {
+            const uint64_t uT = static_cast<uint64_t>(T);
+            int r2r1_hits = 0;
+            static constexpr int MAX_R2R1_HITS = 10;
+            auto try_r2r1 = [&](size_t j2, uint32_t r1i, uint8_t op, bool r2_first) {
+                if (!e1.r2_ok(R2[j2], cone.forbidden_mask)) return;
+                raw.clear();
+                e1.emit_r2(S2[j2], R2[j2], raw);
+                e1.emit_r1(r1i, raw);
+                i64 a = r2_first ? static_cast<i64>(S2[j2]) : static_cast<i64>(S1[r1i]);
+                i64 b = r2_first ? static_cast<i64>(S1[r1i]) : static_cast<i64>(S2[j2]);
+                raw.push_back(RepairStep{T, a, b, op});
+                commit(false);
+                ++r2r1_hits;
+            };
+            // MUL: S2[j] * S1[r1i] == T
+            size_t j = N2 - 1;
+            for (size_t i = 0; i < NR1S && r2r1_hits < MAX_R2R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v < 2ULL) continue;
+                if (r1v > uT) break;
+                if ((uT % r1v) != 0ULL) continue;
+                uint64_t q = uT / r1v;
+                if (j >= 1024 && S2[j - 1024] > q) {
+                    j = static_cast<size_t>(std::upper_bound(S2, S2 + j + 1, q) - S2);
+                    if (j > 0) --j;
+                } else { while (j > 0 && S2[j] > q) --j; }
+                if (S2[j] == q) try_r2r1(j, r1i, OP_MUL, true);
+            }
+            // ADD: S2[j] + S1[r1i] == T
+            j = static_cast<size_t>(std::upper_bound(S2, S2 + N2, uT) - S2);
+            if (j >= N2) j = N2 - 1;
+            for (size_t i = 0; i < NR1S && r2r1_hits < MAX_R2R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v >= uT) break;
+                uint64_t want = uT - r1v;
+                if (j >= 1024 && S2[j - 1024] > want) {
+                    j = static_cast<size_t>(std::upper_bound(S2, S2 + j + 1, want) - S2);
+                    if (j > 0) --j;
+                } else { while (j > 0 && S2[j] > want) --j; }
+                if (S2[j] == want) try_r2r1(j, r1i, OP_ADD, true);
+            }
+            // SUB: S2[j] - S1[r1i] == T
+            j = 0;
+            for (size_t i = 0; i < NR1S && j < N2 && r2r1_hits < MAX_R2R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                i128 want128 = static_cast<i128>(T) + static_cast<i128>(S1[r1i]);
+                if (want128 > vl128) break;
+                uint64_t want = static_cast<uint64_t>(want128);
+                if (j + 1024 < N2 && S2[j + 1024] < want) {
+                    j = static_cast<size_t>(std::lower_bound(S2 + j, S2 + N2, want) - S2);
+                } else { while (j < N2 && S2[j] < want) ++j; }
+                if (j < N2 && S2[j] == want) try_r2r1(j, r1i, OP_SUB, true);
+            }
+            // REV-SUB: S1[r1i] - S2[j] == T
+            j = 0;
+            for (size_t i = 0; i < NR1S && j < N2 && r2r1_hits < MAX_R2R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v <= uT) continue;
+                uint64_t want = r1v - uT;
+                if (j + 1024 < N2 && S2[j + 1024] < want) {
+                    j = static_cast<size_t>(std::lower_bound(S2 + j, S2 + N2, want) - S2);
+                } else { while (j < N2 && S2[j] < want) ++j; }
+                if (j < N2 && S2[j] == want) try_r2r1(j, r1i, OP_SUB, false);
+            }
+            // DIV: S2[j] / S1[r1i] == T (for small r1v <= 64)
+            for (size_t i = 0; i < NR1S && r2r1_hits < MAX_R2R1_HITS; ++i) {
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v < 2ULL) continue;
+                if (r1v > 64ULL) break;
+                i128 prod = static_cast<i128>(T) * static_cast<i128>(r1v);
+                if (prod > vl128) break;
+                uint64_t want = static_cast<uint64_t>(prod);
+                const uint64_t* it = std::lower_bound(S2, S2 + N2, want);
+                if (it != S2 + N2 && *it == want) {
+                    try_r2r1(static_cast<size_t>(it - S2), r1i, OP_DIV, true);
+                }
+            }
+        }
+    }
+
+    if (std::chrono::steady_clock::now() >= deadline) return;
+
+    // 5. cost == 5: E1_R3 op R_1 + Balanced (2+2) R_2_probe op R_2!
+    if (budget >= 5) {
+        // E1_R3 op R_1
+        if (N3 > 0 && NR1S > 0) {
+            const uint64_t uT = static_cast<uint64_t>(T);
+            int r3r1_hits = 0;
+            static constexpr int MAX_R3R1_HITS = 8;
+            auto try_r3r1 = [&](size_t j3, uint32_t r1i, uint8_t op, bool r3_first) {
+                if (!e1.e1_r3_ok(ws, j3, cone.forbidden_mask)) return;
+                raw.clear();
+                if (!e1.emit_e1_r3(ws, j3, vl, raw)) return;
+                e1.emit_r1(r1i, raw);
+                i64 a = r3_first ? static_cast<i64>(S3[j3]) : static_cast<i64>(S1[r1i]);
+                i64 b = r3_first ? static_cast<i64>(S1[r1i]) : static_cast<i64>(S3[j3]);
+                raw.push_back(RepairStep{T, a, b, op});
+                commit(false);
+                ++r3r1_hits;
+            };
+            size_t j = N3 - 1;
+            for (size_t i = 0; i < NR1S && r3r1_hits < MAX_R3R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v < 2ULL) continue;
+                if (r1v > uT) break;
+                if ((uT % r1v) != 0ULL) continue;
+                uint64_t q = uT / r1v;
+                if (j >= 1024 && S3[j - 1024] > q) {
+                    j = static_cast<size_t>(std::upper_bound(S3, S3 + j + 1, q) - S3);
+                    if (j > 0) --j;
+                } else { while (j > 0 && S3[j] > q) --j; }
+                if (S3[j] == q) try_r3r1(j, r1i, OP_MUL, true);
+            }
+            j = static_cast<size_t>(std::upper_bound(S3, S3 + N3, uT) - S3);
+            if (j >= N3) j = N3 - 1;
+            for (size_t i = 0; i < NR1S && r3r1_hits < MAX_R3R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v >= uT) break;
+                uint64_t want = uT - r1v;
+                if (j >= 1024 && S3[j - 1024] > want) {
+                    j = static_cast<size_t>(std::upper_bound(S3, S3 + j + 1, want) - S3);
+                    if (j > 0) --j;
+                } else { while (j > 0 && S3[j] > want) --j; }
+                if (S3[j] == want) try_r3r1(j, r1i, OP_ADD, true);
+            }
+            j = 0;
+            for (size_t i = 0; i < NR1S && j < N3 && r3r1_hits < MAX_R3R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                i128 want128 = static_cast<i128>(T) + static_cast<i128>(S1[r1i]);
+                if (want128 > vl128) break;
+                uint64_t want = static_cast<uint64_t>(want128);
+                if (j + 1024 < N3 && S3[j + 1024] < want) {
+                    j = static_cast<size_t>(std::lower_bound(S3 + j, S3 + N3, want) - S3);
+                } else { while (j < N3 && S3[j] < want) ++j; }
+                if (j < N3 && S3[j] == want) try_r3r1(j, r1i, OP_SUB, true);
+            }
+            j = 0;
+            for (size_t i = 0; i < NR1S && j < N3 && r3r1_hits < MAX_R3R1_HITS; ++i) {
+                if ((i & 8191ULL) == 0 && std::chrono::steady_clock::now() >= deadline) return;
+                uint32_t r1i = safe_r1[i];
+                uint64_t r1v = S1[r1i];
+                if (r1v <= uT) continue;
+                uint64_t want = r1v - uT;
+                if (j + 1024 < N3 && S3[j + 1024] < want) {
+                    j = static_cast<size_t>(std::lower_bound(S3 + j, S3 + N3, want) - S3);
+                } else { while (j < N3 && S3[j] < want) ++j; }
+                if (j < N3 && S3[j] == want) try_r3r1(j, r1i, OP_SUB, false);
+            }
+        }
+
+        // Balanced (2+2) R_2_probe op R_2!
+        if (enable_bal_r2r2 && !r2_probe_idx.empty()) {
+            probe_bal_r2r2_against_r2(T, vl, ws, e1, r2_probe_idx, &cone.forbidden_mask,
+                                      cone.v_safe_vals, press, n_sv, anchor_step,
+                                      budget, deadline, out_cands);
+        }
+    }
+}
+
+// Targeted Collision-Free Mini-R_2 Fallback strictly from V_non_desc(u) (<= 140 nodes, < 8 ms)!
+// Probes cost <= 4 (V op V, R_1 op V, R_2, R_2 op V, R_1 op R_1, R_2 op R_1) with zero forbidden collisions.
+static void run_cone_mini_r2_fallback(const Puzzle& p,
+                                      const std::vector<DagNode>& dag,
+                                      const PostDomCone& cone,
+                                      const DagPressureProfile& press,
+                                      const Engine1Context& e1_bp_ref,
+                                      std::chrono::steady_clock::time_point deadline,
+                                      std::vector<CoreRankedCand>& out_cands) {
+    const i64 T = static_cast<i64>(dag[cone.u].val);
+    const i64 vl = p.value_limit;
+    const i128 vl128 = static_cast<i128>(vl);
+    const int n_sv = static_cast<int>(p.starting_values.size());
+    const int budget = std::min(cone.dom_gain, 4);
+    const int anchor_step = (press.valid && cone.u < static_cast<int>(press.pos_of.size()))
+                                ? press.pos_of[cone.u]
+                                : -1;
+
+    // Pick <= 140 diverse safe nodes from cone.v_safe_ids (all sv first, then lowest bp & spread)
+    struct VC { int prio; int w; i64 val; };
+    std::vector<VC> vcs;
+    vcs.reserve(cone.v_safe_ids.size());
+    std::unordered_set<i64> seen_v;
+    seen_v.reserve(cone.v_safe_ids.size() * 2 + 16);
+    for (int w : cone.v_safe_ids) {
+        i64 v = static_cast<i64>(dag[w].val);
+        if (!seen_v.insert(v).second) continue;
+        int bp = 1;
+        if (w < n_sv) bp = 0;
+        else if (press.valid) {
+            auto it = press.val_bp.find(v);
+            if (it != press.val_bp.end()) bp = it->second;
+        }
+        int pr = (w < n_sv) ? 100000 : ((3 - bp) * 1000 - w);
+        vcs.push_back(VC{pr, w, v});
+    }
+    std::sort(vcs.begin(), vcs.end(), [](const VC& a, const VC& b) {
+        if (a.prio != b.prio) return a.prio > b.prio;
+        return a.w < b.w;
+    });
+    const size_t nv = std::min<size_t>(vcs.size(), 140ULL);
+    std::vector<i64> V;
+    V.reserve(nv);
+    for (size_t i = 0; i < nv; ++i) V.push_back(vcs[i].val);
+
+    // Build exact R_1(V) (<= 12,000 sorted entries)
+    struct MiniR1 { uint64_t val; uint8_t u; uint8_t v; uint8_t op; };
+    std::vector<MiniR1> r1;
+    r1.reserve(std::min<size_t>(nv * nv * 3ULL + 32ULL, 40000ULL));
+    auto add_r1 = [&](i64 val, uint8_t u, uint8_t v, uint8_t op) {
+        if (cone.v_safe_vals.count(val)) return;
+        r1.push_back(MiniR1{static_cast<uint64_t>(val), u, v, op});
+    };
+    for (size_t i = 0; i < nv; ++i) {
+        i64 a = V[i], out = 0;
+        uint8_t ui = static_cast<uint8_t>(i);
+        if (eval_op_safe(OP_ADD, a, a, vl, out)) add_r1(out, ui, ui, OP_ADD);
+        if (a > 1 && eval_op_safe(OP_MUL, a, a, vl, out)) add_r1(out, ui, ui, OP_MUL);
+        if (a > 1) add_r1(1, ui, ui, OP_DIV);
+        for (size_t j = i + 1; j < nv; ++j) {
+            i64 b = V[j];
+            uint8_t uj = static_cast<uint8_t>(j);
+            if (eval_op_safe(OP_ADD, a, b, vl, out)) add_r1(out, ui, uj, OP_ADD);
+            if (a > 1 && b > 1 && eval_op_safe(OP_MUL, a, b, vl, out)) add_r1(out, ui, uj, OP_MUL);
+            if (a > b) add_r1(a - b, ui, uj, OP_SUB);
+            else if (b > a) add_r1(b - a, uj, ui, OP_SUB);
+            if (b > 1 && (a % b) == 0) add_r1(a / b, ui, uj, OP_DIV);
+            if (a > 1 && (b % a) == 0) add_r1(b / a, uj, ui, OP_DIV);
+        }
+    }
+    std::sort(r1.begin(), r1.end(), [](const MiniR1& a, const MiniR1& b) { return a.val < b.val; });
+    r1.erase(std::unique(r1.begin(), r1.end(), [](const MiniR1& a, const MiniR1& b) { return a.val == b.val; }), r1.end());
+    if (r1.size() > 12000ULL) {
+        std::vector<MiniR1> kept;
+        kept.reserve(12000ULL);
+        for (size_t k = 0; k < 12000ULL; ++k) kept.push_back(r1[(k * r1.size()) / 12000ULL]);
+        r1.swap(kept);
+    }
+    const size_t nr1 = r1.size();
+    if (nr1 == 0 || std::chrono::steady_clock::now() >= deadline) return;
+
+    // Build compact R_2(V) (<= 120,000 sorted entries) from top <= 2,400 R_1 x <= 56 V
+    struct MiniR2 { uint64_t val; uint16_t r1i; uint8_t vi; uint8_t op_ord; };
+    std::vector<MiniR2> r2;
+    r2.reserve(131072ULL);
+    const size_t r1_use = std::min<size_t>(nr1, 2400ULL);
+    const size_t v_use = std::min<size_t>(nv, 56ULL);
+    for (size_t k = 0; k < r1_use && r2.size() < 120000ULL; ++k) {
+        if ((k & 255ULL) == 0 && std::chrono::steady_clock::now() >= deadline) break;
+        size_t r1i = (r1_use == nr1) ? k : ((k * nr1) / r1_use);
+        i64 a = static_cast<i64>(r1[r1i].val);
+        uint16_t r1u = static_cast<uint16_t>(r1i);
+        for (size_t vi = 0; vi < v_use && r2.size() < 120000ULL; ++vi) {
+            i64 b = V[vi];
+            uint8_t v8 = static_cast<uint8_t>(vi);
+            i128 s = static_cast<i128>(a) + b;
+            if (s <= vl128) r2.push_back(MiniR2{static_cast<uint64_t>(s), r1u, v8, static_cast<uint8_t>(OP_ADD)});
+            if (a > b) r2.push_back(MiniR2{static_cast<uint64_t>(a - b), r1u, v8, static_cast<uint8_t>(OP_SUB)});
+            else if (b > a) r2.push_back(MiniR2{static_cast<uint64_t>(b - a), r1u, v8, static_cast<uint8_t>(OP_SUB | 4U)});
+            if (a > 1 && b > 1) {
+                i128 m = static_cast<i128>(a) * b;
+                if (m <= vl128) r2.push_back(MiniR2{static_cast<uint64_t>(m), r1u, v8, static_cast<uint8_t>(OP_MUL)});
+                if ((a % b) == 0) r2.push_back(MiniR2{static_cast<uint64_t>(a / b), r1u, v8, static_cast<uint8_t>(OP_DIV)});
+                if ((b % a) == 0) r2.push_back(MiniR2{static_cast<uint64_t>(b / a), r1u, v8, static_cast<uint8_t>(OP_DIV | 4U)});
+            }
+        }
+    }
+    std::sort(r2.begin(), r2.end(), [](const MiniR2& a, const MiniR2& b) { return a.val < b.val; });
+    r2.erase(std::unique(r2.begin(), r2.end(), [](const MiniR2& a, const MiniR2& b) { return a.val == b.val; }), r2.end());
+    const size_t nr2 = r2.size();
+
+    std::vector<RepairStep> raw;
+    raw.reserve(8);
+    auto emit_m1 = [&](size_t i) {
+        const auto& m = r1[i];
+        raw.push_back(RepairStep{static_cast<i64>(m.val), V[m.u], V[m.v], m.op});
+    };
+    auto emit_m2 = [&](size_t i) {
+        const auto& m = r2[i];
+        emit_m1(m.r1i);
+        uint8_t op = m.op_ord & 3U;
+        bool rev = (m.op_ord & 4U) != 0;
+        i64 r1v = static_cast<i64>(r1[m.r1i].val);
+        i64 vv = V[m.vi];
+        raw.push_back(RepairStep{static_cast<i64>(m.val), rev ? vv : r1v, rev ? r1v : vv, op});
+    };
+    auto commit = [&]() {
+        std::vector<RepairStep> clean;
+        int c = finalize_and_verify_chain(cone.v_safe_vals, T, vl, raw, clean);
+        if (c > 0 && c <= budget) {
+            insert_core_cand(out_cands, budget, press, n_sv, anchor_step, cone.v_safe_vals,
+                             e1_bp_ref, c, false, std::move(clean));
+        }
+    };
+
+    auto find_r1 = [&](uint64_t want, size_t& idx_out) -> bool {
+        auto it = std::lower_bound(r1.begin(), r1.end(), want,
+                                   [](const MiniR1& a, uint64_t w) { return a.val < w; });
+        if (it != r1.end() && it->val == want) { idx_out = static_cast<size_t>(it - r1.begin()); return true; }
+        return false;
+    };
+    auto find_r2 = [&](uint64_t want, size_t& idx_out) -> bool {
+        auto it = std::lower_bound(r2.begin(), r2.end(), want,
+                                   [](const MiniR2& a, uint64_t w) { return a.val < w; });
+        if (it != r2.end() && it->val == want) { idx_out = static_cast<size_t>(it - r2.begin()); return true; }
+        return false;
+    };
+
+    // cost == 2..3: R_1 op V, direct R_2, R_2 op V
+    size_t idx = 0;
+    if (find_r2(static_cast<uint64_t>(T), idx)) { raw.clear(); emit_m2(idx); commit(); }
+    for (i64 v : V) {
+        if (T > v && find_r1(static_cast<uint64_t>(T - v), idx)) {
+            raw.clear(); emit_m1(idx); raw.push_back(RepairStep{T, T - v, v, OP_ADD}); commit();
+        }
+        if (static_cast<i128>(T) + v <= vl128 && find_r1(static_cast<uint64_t>(T + v), idx)) {
+            raw.clear(); emit_m1(idx); raw.push_back(RepairStep{T, T + v, v, OP_SUB}); commit();
+        }
+        if (v > T && find_r1(static_cast<uint64_t>(v - T), idx)) {
+            raw.clear(); emit_m1(idx); raw.push_back(RepairStep{T, v, v - T, OP_SUB}); commit();
+        }
+        if (v > 1 && (T % v) == 0 && find_r1(static_cast<uint64_t>(T / v), idx)) {
+            raw.clear(); emit_m1(idx); raw.push_back(RepairStep{T, T / v, v, OP_MUL}); commit();
+        }
+        if (budget >= 3 && nr2 > 0) {
+            if (T > v && find_r2(static_cast<uint64_t>(T - v), idx)) {
+                raw.clear(); emit_m2(idx); raw.push_back(RepairStep{T, T - v, v, OP_ADD}); commit();
+            }
+            if (static_cast<i128>(T) + v <= vl128 && find_r2(static_cast<uint64_t>(T + v), idx)) {
+                raw.clear(); emit_m2(idx); raw.push_back(RepairStep{T, T + v, v, OP_SUB}); commit();
+            }
+            if (v > T && find_r2(static_cast<uint64_t>(v - T), idx)) {
+                raw.clear(); emit_m2(idx); raw.push_back(RepairStep{T, v, v - T, OP_SUB}); commit();
+            }
+            if (v > 1 && (T % v) == 0 && find_r2(static_cast<uint64_t>(T / v), idx)) {
+                raw.clear(); emit_m2(idx); raw.push_back(RepairStep{T, T / v, v, OP_MUL}); commit();
+            }
+            if (v > 1 && static_cast<i128>(T) * v <= vl128 && find_r2(static_cast<uint64_t>(T * v), idx)) {
+                raw.clear(); emit_m2(idx); raw.push_back(RepairStep{T, T * v, v, OP_DIV}); commit();
+            }
+        }
+    }
+
+    // cost == 3: R_1 op R_1
+    const uint64_t uT = static_cast<uint64_t>(T);
+    if (budget >= 3) {
+        size_t j = nr1 - 1;
+        const uint64_t rt = static_cast<uint64_t>(exact_isqrt(T));
+        for (size_t i = 0; i < nr1 && r1[i].val <= rt; ++i) {
+            if (r1[i].val < 2ULL || (uT % r1[i].val) != 0ULL) continue;
+            uint64_t q = uT / r1[i].val;
+            while (j > i && r1[j].val > q) --j;
+            if (r1[j].val == q) {
+                raw.clear(); emit_m1(i); if (j != i) emit_m1(j);
+                raw.push_back(RepairStep{T, static_cast<i64>(r1[i].val), static_cast<i64>(q), OP_MUL});
+                commit();
+            }
+        }
+        j = nr1 - 1;
+        for (size_t i = 0; i < nr1 && r1[i].val <= uT / 2ULL; ++i) {
+            uint64_t want = uT - r1[i].val;
+            while (j > i && r1[j].val > want) --j;
+            if (r1[j].val == want) {
+                raw.clear(); emit_m1(i); if (j != i) emit_m1(j);
+                raw.push_back(RepairStep{T, static_cast<i64>(r1[i].val), static_cast<i64>(want), OP_ADD});
+                commit();
+            }
+        }
+        j = 0;
+        for (size_t i = 0; i < nr1; ++i) {
+            i128 want128 = static_cast<i128>(r1[i].val) + T;
+            if (want128 > vl128) break;
+            uint64_t want = static_cast<uint64_t>(want128);
+            while (j < nr1 && r1[j].val < want) ++j;
+            if (j < nr1 && r1[j].val == want) {
+                raw.clear(); emit_m1(j); emit_m1(i);
+                raw.push_back(RepairStep{T, static_cast<i64>(want), static_cast<i64>(r1[i].val), OP_SUB});
+                commit();
+            }
+        }
+    }
+
+    // cost == 4: R_2 op R_1
+    if (budget >= 4 && nr2 > 0 && std::chrono::steady_clock::now() < deadline) {
+        int hits = 0;
+        size_t j = nr2 - 1;
+        for (size_t i = 0; i < nr1 && hits < 6; ++i) {
+            uint64_t r1v = r1[i].val;
+            if (r1v < 2ULL) continue;
+            if (r1v > uT) break;
+            if ((uT % r1v) != 0ULL) continue;
+            uint64_t q = uT / r1v;
+            while (j > 0 && r2[j].val > q) --j;
+            if (r2[j].val == q) {
+                raw.clear(); emit_m2(j); emit_m1(i);
+                raw.push_back(RepairStep{T, static_cast<i64>(q), static_cast<i64>(r1v), OP_MUL});
+                commit(); ++hits;
+            }
+        }
+        j = nr2 - 1;
+        for (size_t i = 0; i < nr1 && hits < 6; ++i) {
+            uint64_t r1v = r1[i].val;
+            if (r1v >= uT) break;
+            uint64_t want = uT - r1v;
+            while (j > 0 && r2[j].val > want) --j;
+            if (r2[j].val == want) {
+                raw.clear(); emit_m2(j); emit_m1(i);
+                raw.push_back(RepairStep{T, static_cast<i64>(want), static_cast<i64>(r1v), OP_ADD});
+                commit(); ++hits;
+            }
+        }
+        j = 0;
+        for (size_t i = 0; i < nr1 && j < nr2 && hits < 6; ++i) {
+            i128 want128 = static_cast<i128>(T) + static_cast<i128>(r1[i].val);
+            if (want128 > vl128) break;
+            uint64_t want = static_cast<uint64_t>(want128);
+            while (j < nr2 && r2[j].val < want) ++j;
+            if (j < nr2 && r2[j].val == want) {
+                raw.clear(); emit_m2(j); emit_m1(i);
+                raw.push_back(RepairStep{T, static_cast<i64>(want), static_cast<i64>(r1[i].val), OP_SUB});
+                commit(); ++hits;
+            }
+        }
+        j = 0;
+        for (size_t i = 0; i < nr1 && j < nr2 && hits < 6; ++i) {
+            uint64_t r1v = r1[i].val;
+            if (r1v <= uT) continue;
+            uint64_t want = r1v - uT;
+            while (j < nr2 && r2[j].val < want) ++j;
+            if (j < nr2 && r2[j].val == want) {
+                raw.clear(); emit_m2(j); emit_m1(i);
+                raw.push_back(RepairStep{T, static_cast<i64>(r1v), static_cast<i64>(want), OP_SUB});
+                commit(); ++hits;
+            }
+        }
     }
 }
 
@@ -6788,6 +8204,8 @@ struct MmgbOutcome {
     int win_cluster_fan2 = 0;
     int win_hub_inject = 0;
     int win_anchor_or_remat = 0;
+    int win_core_1exit = 0;
+    int win_bal_r2r2 = 0;
     int cluster_bridge_hits = 0;
     size_t max_r3_entries = 0;
     size_t max_r4_entries = 0;
@@ -6815,18 +8233,34 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
         out.peak_ram_mb = get_process_peak_ram_mb();
         return out;
     }
+    std::vector<Instr> P_work = P_best;
 
     BasinArchiveCollector archive;
     FastRng rng(splitmix64(opts.seed ^ hash_puzzle_u64(p)));
 
+    auto hash_prog_vals = [&](const std::vector<Instr>& prog) -> u64 {
+        auto vals = extract_sorted_non_target_vals(p, prog);
+        u64 h = splitmix64(static_cast<u64>(vals.size()) ^ 0xA5A5A5A5A5A5A5A5ULL);
+        for (uint64_t v : vals) h = splitmix64(h ^ splitmix64(v));
+        return h;
+    };
+
+    std::unordered_set<u64> visited_work_hashes;
+    u64 cur_work_hash = hash_prog_vals(P_work);
+    visited_work_hashes.insert(cur_work_hash);
+    u64 last_core_work_hash = 0ULL;
+
     // Cache non-start values of P_best for O(|pr|) fast diversity pre-check during archiving
     std::unordered_set<uint64_t> best_non_start_set;
+    int best_peak_live = 48;
+    int best_steps_at_R = 0;
     auto refresh_best_non_start_set = [&]() {
         best_non_start_set.clear();
         auto vals = extract_sorted_non_target_vals(p, P_best);
         best_non_start_set.reserve(vals.size() * 2 + 16);
         for (uint64_t v : vals) best_non_start_set.insert(v);
         for (i64 t : p.targets) best_non_start_set.insert(static_cast<uint64_t>(t));
+        compute_prog_pressure(p, P_best, best_peak_live, best_steps_at_R);
     };
     refresh_best_non_start_set();
 
@@ -6838,17 +8272,24 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
         const std::vector<Instr>& best_c =
             (polished.size() < cand.size() && verify_program_exact(p, polished)) ? polished : cand;
 
+        int pk_c = pk_hint, atR_c = 0;
+        compute_prog_pressure(p, best_c, pk_c, atR_c);
         if (!opts.export_basins_path.empty() &&
             static_cast<int>(best_c.size()) <= static_cast<int>(P_best.size()) + 4) {
-            archive.submit_program(p, best_c, tag, static_cast<int>(P_best.size()), pk_hint);
+            archive.submit_program(p, best_c, tag, static_cast<int>(P_best.size()), pk_c, atR_c);
         }
         if (best_c.size() >= P_best.size()) return false;
         P_best = best_c;
+        P_work = best_c;
+        cur_work_hash = hash_prog_vals(P_work);
+        visited_work_hashes.insert(cur_work_hash);
         refresh_best_non_start_set();
         if (tag == "leaf_r3") ++out.win_leaf_r3;
         else if (tag == "r4_hit") ++out.win_r4_hit;
         else if (tag == "cluster_fan2") ++out.win_cluster_fan2;
         else if (tag == "hub_inject") ++out.win_hub_inject;
+        else if (tag == "core_1exit") ++out.win_core_1exit;
+        else if (tag == "bal_r2r2") ++out.win_bal_r2r2;
         if (is_anchor_or_remat) ++out.win_anchor_or_remat;
         return true;
     };
@@ -6862,22 +8303,24 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
         const int dag_ops = static_cast<int>(pr.size() - p.starting_values.size());
         const int cur_best = static_cast<int>(P_best.size());
         if (dag_ops >= cur_best) {
-            const int near_slack = (tag == "cluster_fan2" || tag == "hub_inject") ? 1 : 2;
+            const int near_slack = (tag == "cluster_fan2" || tag == "hub_inject" ||
+                                    tag == "core_1exit" || tag == "bal_r2r2") ? 1 : 2;
+            const int min_new = (tag == "core_1exit" || tag == "bal_r2r2") ? 3 : 4;
             if (!allow_archive_near || opts.export_basins_path.empty() || dag_ops > cur_best + near_slack) {
                 return false;
             }
-            // Fast diversity pre-check: require >= 4 distinct non-start values vs P_best before scheduling!
+            // Fast diversity pre-check: require >= min_new distinct non-start values vs P_best before scheduling!
             int new_non_start = 0;
             for (size_t u = p.starting_values.size(); u < pr.size(); ++u) {
                 if (!best_non_start_set.count(pr[u].val)) {
-                    if (++new_non_start >= 4) break;
+                    if (++new_non_start >= min_new) break;
                 }
             }
-            if (new_non_start < 4) return false;
+            if (new_non_start < min_new) return false;
         }
         const int remat_lim = std::max(0, std::min(4, cur_best - dag_ops - 1));
         const int n_trials = (dag_ops < cur_best) ? 64 : 16;
-        std::vector<i64> anchors = extract_chronological_anchor_values(p, P_best);
+        std::vector<i64> anchors = extract_chronological_anchor_values(p, P_work);
         auto sr = schedule_dag_v2(p, pr, rng.next(), true, false, remat_lim, anchors, n_trials);
         if (!sr.valid) return false;
         bool rescued = sr.used_anchor || (sr.remat_clones > 0);
@@ -6916,10 +8359,10 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
 
     auto refresh_state = [&](std::vector<DagNode>& D_cur, DagInfo& info,
                              DagPressureProfile& press) -> bool {
-        D_cur = lift_program_to_dag(p, P_best);
+        D_cur = lift_program_to_dag(p, P_work);
         if (D_cur.empty()) return false;
         info = analyze_dag(p, D_cur);
-        std::vector<i64> anchors = extract_chronological_anchor_values(p, P_best);
+        std::vector<i64> anchors = extract_chronological_anchor_values(p, P_work);
         auto sr = schedule_dag_v2(p, D_cur, rng.next(), true, false, 0, anchors, 32);
         if (sr.valid) {
             if (sr.program.size() < P_best.size()) {
@@ -6953,7 +8396,7 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
             }
             return {static_cast<int>(prog.size()), -sv_alive, -static_cast<int>(uniq.size())};
         };
-        std::vector<Instr> sliced = backward_slice_program_for_targets(p, P_best, kept_targets);
+        std::vector<Instr> sliced = backward_slice_program_for_targets(p, P_work, kept_targets);
         bool ok_a = verify_program_exact(p_sub, sliced);
         std::vector<i64> anchors = extract_chronological_anchor_values(p_sub, sliced);
         auto sr = schedule_dag_v2(p_sub, d_base, rng.next(), false, true, 0, anchors, 32);
@@ -6965,6 +8408,347 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
         if (ok_b) { p_base_out = std::move(sr.program); return true; }
         if (ok_a) { p_base_out = std::move(sliced); return true; }
         return false;
+    };
+
+    // Helper: Internal 1-Exit Shared-Core Cone MITM (`core_1exit`) + Balanced (2+2) 5-Op (`bal_r2r2`)
+    // Reuses ONE shared V_all R_1/R_2/E1_R3 table (earliest-step collision preference) per pass!
+    auto run_core_1exit_and_bal_r2r2_pass = [&](std::chrono::steady_clock::time_point pass_dl,
+                                                std::vector<Instr>& neutral_kick_out) -> bool {
+        neutral_kick_out.clear();
+        if (!opts.enable_engine1 || (!opts.enable_core_1exit && !opts.enable_bal_r2r2)) return false;
+
+        bool any_strict_win = false;
+        int best_neutral_ndiff = -1;
+        int best_neutral_pk = INF_INT;
+        int best_neutral_atR = INF_INT;
+
+        for (int pass_rep = 0; pass_rep < 3; ++pass_rep) {
+            if (std::chrono::steady_clock::now() >= pass_dl) break;
+            std::vector<DagNode> D_cur;
+            DagInfo info;
+            DagPressureProfile press;
+            if (!refresh_state(D_cur, info, press) || info.targets.empty()) break;
+            last_core_work_hash = cur_work_hash;
+
+            const int N = info.N;
+            const int n_sv = info.n_sv;
+
+            // 1. Enumerate all strictly internal 1-exit shared_core cones (dom_gain >= 4)
+            std::vector<PostDomCone> cones;
+            int max_cone_dom = 0;
+            bool has_cone_dom_ge5 = false;
+            if (opts.enable_core_1exit) {
+                for (int u = n_sv; u < N; ++u) {
+                    if (info.node_to_target[u] >= 0) continue;     // strictly internal (non-target!)
+                    if (info.node_aff_count[u] < 2) continue;      // shared_core (reach >= 2!)
+                    PostDomCone cone = compute_post_dom_cone(D_cur, info, u);
+                    if (cone.dom_gain < 4) continue;
+                    max_cone_dom = std::max(max_cone_dom, cone.dom_gain);
+                    if (cone.dom_gain >= 5) has_cone_dom_ge5 = true;
+                    cones.push_back(std::move(cone));
+                }
+                // Prioritize largest dom_gain and smallest bit-length u!
+                std::sort(cones.begin(), cones.end(), [](const PostDomCone& a, const PostDomCone& b) {
+                    if (a.dom_gain != b.dom_gain) return a.dom_gain > b.dom_gain;
+                    if (a.u_bitlen != b.u_bitlen) return a.u_bitlen < b.u_bitlen;
+                    if (a.deps != b.deps) return a.deps > b.deps;
+                    return a.u < b.u;
+                });
+            }
+
+            // 2. Enumerate leaf targets with excl >= 5 for Balanced (2+2) R_2_probe op R_2
+            struct LeafBalTarget {
+                int tk = -1;
+                int tnode = -1;
+                i64 T = 0;
+                int excl = 0;
+                NodeBitset384 forb;
+                std::unordered_set<i64> safe_vals;
+            };
+            std::vector<LeafBalTarget> bal_leaves;
+            if (opts.enable_bal_r2r2) {
+                for (size_t k = 0; k < info.targets.size(); ++k) {
+                    if (info.excl_cost[k] < 5 || info.tnode[k] < n_sv) continue;
+                    LeafBalTarget lb;
+                    lb.tk = static_cast<int>(k);
+                    lb.tnode = info.tnode[k];
+                    lb.T = info.targets[k];
+                    lb.excl = info.excl_cost[k];
+                    lb.safe_vals.reserve(static_cast<size_t>(N) * 2 + 16);
+                    for (int w = 0; w < N; ++w) {
+                        bool is_excl = (w >= n_sv && info.node_aff_count[w] == 1 &&
+                                        info.mask_has_target(w, static_cast<int>(k)));
+                        if (is_excl) lb.forb.set(w);
+                        else lb.safe_vals.insert(static_cast<i64>(D_cur[w].val));
+                    }
+                    bal_leaves.push_back(std::move(lb));
+                }
+                std::sort(bal_leaves.begin(), bal_leaves.end(),
+                          [](const LeafBalTarget& a, const LeafBalTarget& b) {
+                              if (a.excl != b.excl) return a.excl > b.excl;
+                              return a.T < b.T;
+                          });
+            }
+
+            if (cones.empty() && bal_leaves.empty()) break;
+
+            // 3. Build ONE shared Engine-1 table on V_all with earliest-step collision preference!
+            const size_t core_r2_cap = std::min<size_t>(ws.plan.eff_r2_cap, 12000000ULL);
+            size_t core_e1_r3_cap = 0;
+            if (opts.enable_core_1exit && max_cone_dom >= 5 && ws.plan.eff_r3_cap > 0) {
+                const size_t max_r3_ram = (ws.plan.table_budget_bytes / 2ULL) / 13ULL;
+                const size_t want_r3 = (opts.time_per_puzzle >= 14.0) ? 8000000ULL : 6000000ULL;
+                core_e1_r3_cap = std::min<size_t>(
+                    ws.plan.eff_r3_cap,
+                    std::min<size_t>(want_r3, std::max<size_t>(4096ULL, max_r3_ram)));
+            }
+            build_engine1_tables(p, D_cur, &press, max_target, core_r2_cap,
+                                 core_e1_r3_cap, num_threads, ws, e1, true);
+            out.max_e1_r3_entries = std::max(out.max_e1_r3_entries, ws.r4_size);
+
+            // Extract compact deduplicated R_2_probe slice (<= 16,384 entries)
+            std::vector<uint32_t> r2_probe_idx;
+            if (opts.enable_bal_r2r2 && ws.table_size > 0 && (has_cone_dom_ge5 || !bal_leaves.empty())) {
+                r2_probe_idx = extract_r2_probe_slice(ws, e1, max_target, 16384ULL);
+            }
+
+            // 4. Parallel probe across ALL internal cones + ALL bal_r2r2 leaf targets!
+            const size_t NC = cones.size();
+            const size_t NL = bal_leaves.size();
+            std::vector<std::vector<CoreRankedCand>> cone_cands(NC);
+            std::vector<std::vector<CoreRankedCand>> leaf_cands(NL);
+
+            auto probe_dl = std::min(pass_dl, std::chrono::steady_clock::now() + std::chrono::milliseconds(1600));
+            const int T_probe = std::max(1, std::min(num_threads, SharedGbWorkspace::MAX_THREADS));
+            const int64_t total_jobs = static_cast<int64_t>(NC + NL);
+
+#ifdef _OPENMP
+#pragma omp parallel for num_threads(T_probe) schedule(dynamic, 1)
+#endif
+            for (int64_t ji = 0; ji < total_jobs; ++ji) {
+                if (std::chrono::steady_clock::now() >= probe_dl) continue;
+                size_t u_ji = static_cast<size_t>(ji);
+                if (u_ji < NC) {
+                    probe_core_1exit_single_cone(p, D_cur, cones[u_ji], press, ws, e1,
+                                                 r2_probe_idx, opts.enable_bal_r2r2,
+                                                 probe_dl, cone_cands[u_ji]);
+                } else {
+                    size_t li = u_ji - NC;
+                    const auto& lb = bal_leaves[li];
+                    int anchor_st = (press.valid && lb.tnode < static_cast<int>(press.pos_of.size()))
+                                        ? press.pos_of[lb.tnode]
+                                        : -1;
+                    int leaf_bud = std::min(5, lb.excl);
+                    probe_bal_r2r2_against_r2(lb.T, p.value_limit, ws, e1, r2_probe_idx,
+                                              &lb.forb, lb.safe_vals, press, n_sv, anchor_st,
+                                              leaf_bud, probe_dl, leaf_cands[li]);
+                }
+            }
+
+            // 5. Targeted Collision-Free Mini-R_2 Fallback for up to top-4 largest cones (dom_gain >= 5)
+            //    that got zero cycle-free strict hits from the shared table!
+            int mini_done = 0;
+            for (size_t ci = 0; ci < NC && mini_done < 4; ++ci) {
+                if (std::chrono::steady_clock::now() >= pass_dl) break;
+                if (cones[ci].dom_gain < 5) continue;
+                bool has_strict = false;
+                for (const auto& cc : cone_cands[ci]) {
+                    if (cc.cost < cones[ci].dom_gain) { has_strict = true; break; }
+                }
+                if (has_strict) continue;
+                auto mdl = std::min(pass_dl, std::chrono::steady_clock::now() + std::chrono::milliseconds(10));
+                run_cone_mini_r2_fallback(p, D_cur, cones[ci], press, e1, mdl, cone_cands[ci]);
+                ++mini_done;
+            }
+
+            // Release E1_R3 buffer immediately under --no-r4 so peak RAM stays well under 1 GB!
+            if (!opts.enable_r4 && ws.r4_vals.capacity() > 0) {
+                ws.r4_vals.clear(); ws.r4_vals.shrink_to_fit();
+                ws.r4_r3idx.clear(); ws.r4_r3idx.shrink_to_fit();
+                ws.r4_opv.clear(); ws.r4_opv.shrink_to_fit();
+                ws.r4_size = 0;
+            }
+
+            // 6. Register-Aware Top-K (K=4) Compilation for Internal Cones!
+            auto cand_cmp = [](const CoreRankedCand& a, const CoreRankedCand& b) {
+                if (a.cost != b.cost) return a.cost < b.cost;
+                if (a.dead_before_peak_pulls != b.dead_before_peak_pulls) {
+                    return a.dead_before_peak_pulls < b.dead_before_peak_pulls;
+                }
+                if (a.max_span_ext != b.max_span_ext) return a.max_span_ext < b.max_span_ext;
+                return a.bp_score < b.bp_score;
+            };
+
+            bool rep_won = false;
+            std::vector<i64> work_anchors = extract_chronological_anchor_values(p, P_work);
+            int neutral_compiled_cnt = 0;
+
+            for (size_t ci = 0; ci < NC && !rep_won; ++ci) {
+                if (std::chrono::steady_clock::now() >= pass_dl) break;
+                auto& cvec = cone_cands[ci];
+                if (cvec.empty()) continue;
+                std::sort(cvec.begin(), cvec.end(), cand_cmp);
+
+                // Select up to Top-K=4 distinct ranked candidates (+ 1 neutral diverse candidate if needed)
+                std::vector<size_t> try_idxs;
+                for (size_t i = 0; i < cvec.size() && try_idxs.size() < 4; ++i) try_idxs.push_back(i);
+                bool has_neutral_in_top4 = false;
+                for (size_t idx : try_idxs) if (cvec[idx].cost == cones[ci].dom_gain) has_neutral_in_top4 = true;
+                if (!has_neutral_in_top4) {
+                    for (size_t i = 4; i < cvec.size(); ++i) {
+                        if (cvec[i].cost == cones[ci].dom_gain) { try_idxs.push_back(i); break; }
+                    }
+                }
+
+                for (size_t idx : try_idxs) {
+                    if (std::chrono::steady_clock::now() >= pass_dl) break;
+                    const auto& cand = cvec[idx];
+                    auto pr = splice_single_dom_collapse(p, D_cur, cones[ci], cand.steps);
+                    if (pr.empty()) continue;
+                    pr = fast_algebraic_dag_polish(p, pr);
+                    const int dag_ops = static_cast<int>(pr.size() - static_cast<size_t>(n_sv));
+                    const int cur_best = static_cast<int>(P_best.size());
+                    const std::string tag = cand.from_bal_r2r2 ? "bal_r2r2" : "core_1exit";
+
+                    if (dag_ops < cur_best) {
+                        const int remat_lim = std::max(0, std::min(6, cur_best - dag_ops));
+                        auto sr = schedule_dag_v2(p, pr, rng.next(), true, false, remat_lim, work_anchors, 64);
+                        if (!sr.valid) continue;
+                        bool rescued = sr.used_anchor || (sr.remat_clones > 0);
+                        if (try_commit_prog(sr.program, tag, rescued, sr.peak_live)) {
+                            any_strict_win = true;
+                            rep_won = true;
+                            break;
+                        }
+                        // Also capture delta == 0 neutral core-cone swap on remat-heavy puzzles (where dag_ops < cur_best)!
+                        if (static_cast<int>(sr.program.size()) == cur_best && verify_program_exact(p, sr.program)) {
+                            int ndiff_best = 0;
+                            for (size_t u = static_cast<size_t>(n_sv); u < pr.size(); ++u) {
+                                if (!best_non_start_set.count(pr[u].val)) ++ndiff_best;
+                            }
+                            if (ndiff_best >= 3) {
+                                int pk_c = 48, atR_c = 0;
+                                compute_prog_pressure(p, sr.program, pk_c, atR_c);
+                                u64 chash = hash_prog_vals(sr.program);
+                                if (!visited_work_hashes.count(chash)) {
+                                    if (ndiff_best > best_neutral_ndiff ||
+                                        (ndiff_best == best_neutral_ndiff &&
+                                         (pk_c < best_neutral_pk ||
+                                          (pk_c == best_neutral_pk && atR_c < best_neutral_atR)))) {
+                                        best_neutral_ndiff = ndiff_best;
+                                        best_neutral_pk = pk_c;
+                                        best_neutral_atR = atR_c;
+                                        neutral_kick_out = sr.program;
+                                    }
+                                }
+                            }
+                        }
+                    } else if (dag_ops <= cur_best + 1 && neutral_compiled_cnt < 18) {
+                        // Neutral (delta == 0) or +1 low-pressure core-cone swap!
+                        int ndiff_best = 0;
+                        for (size_t u = static_cast<size_t>(n_sv); u < pr.size(); ++u) {
+                            if (!best_non_start_set.count(pr[u].val)) ++ndiff_best;
+                        }
+                        if (ndiff_best < 3) continue;
+                        ++neutral_compiled_cnt;
+                        auto sr = schedule_dag_v2(p, pr, rng.next(), true, false, 0, work_anchors, 24);
+                        if (!sr.valid || !verify_program_exact(p, sr.program)) continue;
+                        std::vector<Instr> pol = post_cse_dce_program(p, sr.program);
+                        const std::vector<Instr>& comp =
+                            (pol.size() < sr.program.size() && verify_program_exact(p, pol)) ? pol : sr.program;
+                        const int comp_len = static_cast<int>(comp.size());
+                        if (comp_len < cur_best) {
+                            bool rescued = sr.used_anchor || (sr.remat_clones > 0);
+                            if (try_commit_prog(comp, tag, rescued, sr.peak_live)) {
+                                any_strict_win = true;
+                                rep_won = true;
+                                break;
+                            }
+                        } else {
+                            int pk_c = 48, atR_c = 0;
+                            compute_prog_pressure(p, comp, pk_c, atR_c);
+                            const bool lower_press =
+                                (pk_c < best_peak_live) ||
+                                (pk_c == best_peak_live && atR_c < best_steps_at_R);
+                            if (comp_len == cur_best || (comp_len == cur_best + 1 && lower_press)) {
+                                if (!opts.export_basins_path.empty()) {
+                                    archive.submit_program(p, comp, tag, cur_best, pk_c, atR_c);
+                                }
+                                if (comp_len == cur_best) {
+                                    u64 chash = hash_prog_vals(comp);
+                                    if (!visited_work_hashes.count(chash)) {
+                                        if (ndiff_best > best_neutral_ndiff ||
+                                            (ndiff_best == best_neutral_ndiff &&
+                                             (pk_c < best_neutral_pk ||
+                                              (pk_c == best_neutral_pk && atR_c < best_neutral_atR)))) {
+                                            best_neutral_ndiff = ndiff_best;
+                                            best_neutral_pk = pk_c;
+                                            best_neutral_atR = atR_c;
+                                            neutral_kick_out = comp;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 7. Compile Top-K=4 Balanced (2+2) R_2 op R_2 Leaf Candidates!
+            for (size_t li = 0; li < NL && !rep_won; ++li) {
+                if (std::chrono::steady_clock::now() >= pass_dl) break;
+                auto& lvec = leaf_cands[li];
+                if (lvec.empty()) continue;
+                std::sort(lvec.begin(), lvec.end(), cand_cmp);
+                const auto& lb = bal_leaves[li];
+
+                std::vector<DagNode> d_sub;
+                std::vector<i64> m_sub, k_sub;
+                drop_nodes_and_prune(D_cur, info, {lb.tnode}, d_sub, m_sub, k_sub);
+                if (m_sub.size() != 1 || m_sub[0] != lb.T) continue;
+
+                const size_t try_n = std::min<size_t>(lvec.size(), 4ULL);
+                for (size_t idx = 0; idx < try_n; ++idx) {
+                    if (std::chrono::steady_clock::now() >= pass_dl) break;
+                    std::vector<DagNode> d_try = d_sub;
+                    if (!append_chain_to_dag(p, d_try, lvec[idx].steps)) continue;
+                    auto pr = prune_and_dedup_dag(p, d_try);
+                    if (pr.empty()) continue;
+                    pr = fast_algebraic_dag_polish(p, pr);
+                    const int dag_ops = static_cast<int>(pr.size() - static_cast<size_t>(n_sv));
+                    const int cur_best = static_cast<int>(P_best.size());
+
+                    if (dag_ops < cur_best) {
+                        const int remat_lim = std::max(0, std::min(4, cur_best - dag_ops - 1));
+                        auto sr = schedule_dag_v2(p, pr, rng.next(), true, false, remat_lim, work_anchors, 64);
+                        if (!sr.valid) continue;
+                        bool rescued = sr.used_anchor || (sr.remat_clones > 0);
+                        if (try_commit_prog(sr.program, "bal_r2r2", rescued, sr.peak_live)) {
+                            any_strict_win = true;
+                            rep_won = true;
+                            break;
+                        }
+                    } else if (dag_ops == cur_best && !opts.export_basins_path.empty() && neutral_compiled_cnt < 24) {
+                        int ndiff_best = 0;
+                        for (size_t u = static_cast<size_t>(n_sv); u < pr.size(); ++u) {
+                            if (!best_non_start_set.count(pr[u].val)) ++ndiff_best;
+                        }
+                        if (ndiff_best < 3) continue;
+                        ++neutral_compiled_cnt;
+                        auto sr = schedule_dag_v2(p, pr, rng.next(), true, false, 0, work_anchors, 20);
+                        if (!sr.valid || !verify_program_exact(p, sr.program)) continue;
+                        int pk_c = 48, atR_c = 0;
+                        compute_prog_pressure(p, sr.program, pk_c, atR_c);
+                        if (static_cast<int>(sr.program.size()) == cur_best) {
+                            archive.submit_program(p, sr.program, "bal_r2r2", cur_best, pk_c, atR_c);
+                        }
+                    }
+                }
+            }
+
+            if (!rep_won) break;
+        }
+        return any_strict_win;
     };
 
     // Helper: Joint `fan=2` & `fan=3-4` Cluster Ruin (Step 2A) + Hub Injection (Step 2B)
@@ -7669,7 +9453,8 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
                 out.max_e1_r3_entries = std::max(out.max_e1_r3_entries, ws.r4_size);
                 auto dl1 = std::min(sweep_dl,
                                     std::chrono::steady_clock::now() + std::chrono::milliseconds(2200));
-                run_engine1_mitm(p, batch_targets, batch_budgets, ws, e1, num_threads, 4, dl1, e1_topk);
+                run_engine1_mitm(p, batch_targets, batch_budgets, ws, e1, num_threads, 4, dl1, e1_topk,
+                                 opts.enable_bal_r2r2);
                 // When --no-r4 is active, release E1_R3 buffer before Engine 2 so peak RAM stays < 750 MB!
                 if (!opts.enable_r4 && ws.r4_vals.capacity() > 0) {
                     ws.r4_vals.clear(); ws.r4_vals.shrink_to_fit();
@@ -7758,16 +9543,17 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
                     std::vector<DagNode> d_win;
                     std::vector<i64> m_win, k_win;
                     drop_nodes_and_prune(D_cur, info, win_seeds, d_win, m_win, k_win);
-                    bool ok_all = true, any_r4 = false;
+                    bool ok_all = true, any_r4 = false, any_bal = false;
                     for (const auto& w : wins) {
                         int c1 = w.has_e1 ? e1_topk[w.bi][0].cost : INF_INT;
                         int c2 = w.has_e2 ? e2_best[w.bi].cost : INF_INT;
                         bool use_e2 = (c2 < c1) || (c2 == c1 && w.has_e2);
                         if (use_e2 && w.e2_r4) any_r4 = true;
+                        if (!use_e2 && w.has_e1 && e1_topk[w.bi][0].used_bal_r2r2) any_bal = true;
                         const auto& steps = use_e2 ? e2_best[w.bi].steps : e1_topk[w.bi][0].steps;
                         if (!append_chain_to_dag(p, d_win, steps)) { ok_all = false; break; }
                     }
-                    if (ok_all) try_commit_dag(d_win, any_r4 ? "r4_hit" : "leaf_r3", true);
+                    if (ok_all) try_commit_dag(d_win, any_r4 ? "r4_hit" : (any_bal ? "bal_r2r2" : "leaf_r3"), true);
                 }
 
                 // Per-target individual fallback (so 1 high-pressure target never blocks another win!)
@@ -7790,7 +9576,7 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
 
                     if (w.has_e2) {
                         const std::string tag2 = w.e2_r4 ? "r4_hit" : "leaf_r3";
-                        std::vector<Instr> p_minus = backward_slice_program_for_targets(p, P_best, k_sub);
+                        std::vector<Instr> p_minus = backward_slice_program_for_targets(p, P_work, k_sub);
                         if (p_minus.size() + e2_best[w.bi].steps.size() < P_best.size()) {
                             std::vector<Instr> cand_p;
                             if (append_e2_steps_zero_spill(p, p_minus, {{w.T, e2_best[w.bi].steps}}, cand_p) &&
@@ -7802,15 +9588,16 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
                         }
                     }
                     if (w.has_e1) {
-                        std::vector<Instr> p_minus = backward_slice_program_for_targets(p, P_best, k_sub);
+                        std::vector<Instr> p_minus = backward_slice_program_for_targets(p, P_work, k_sub);
                         for (const auto& cand : e1_topk[w.bi]) {
+                            const std::string tag1 = cand.used_bal_r2r2 ? "bal_r2r2" : "leaf_r3";
                             if (p_minus.size() + cand.steps.size() < P_best.size()) {
                                 std::vector<Instr> cand_p;
                                 if (append_e2_steps_zero_spill(p, p_minus, {{w.T, cand.steps}}, cand_p) &&
-                                    try_commit_prog(cand_p, "leaf_r3", false)) break;
+                                    try_commit_prog(cand_p, tag1, false)) break;
                             }
                             std::vector<DagNode> d_try = d_sub;
-                            if (append_chain_to_dag(p, d_try, cand.steps) && try_commit_dag(d_try, "leaf_r3", true)) {
+                            if (append_chain_to_dag(p, d_try, cand.steps) && try_commit_dag(d_try, tag1, true)) {
                                 break;
                             }
                         }
@@ -7821,25 +9608,45 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
     };
 
     // ========================================================================
-    // Round 0: Full Heavy-Leaf Massive Sweep (Lossless R_3 + Stratified R_4)
+    // Round 0: Internal 1-Exit Core Cone + Balanced (2+2) R2xR2 + Heavy-Leaf Sweep
     // ========================================================================
+    std::vector<Instr> pending_neutral_kick;
     {
+        const size_t r0_len_before = P_best.size();
+        auto core0_dl = std::min(hard_deadline,
+                                 start_tp + std::chrono::milliseconds(
+                                     static_cast<int64_t>(std::min(4000.0, opts.time_per_puzzle * 250.0))));
+        run_core_1exit_and_bal_r2r2_pass(core0_dl, pending_neutral_kick);
+
         auto r0_dl = std::min(hard_deadline,
-                              start_tp + std::chrono::milliseconds(static_cast<int64_t>(opts.time_per_puzzle * 550.0)));
+                              start_tp + std::chrono::milliseconds(static_cast<int64_t>(opts.time_per_puzzle * 600.0)));
         run_heavy_leaf_sweep(true, r0_dl);
+
+        // Neutral Core-Swap Kick (delta == 0) if Round 0 had 0 strict improvements & rounds >= 2!
+        if (P_best.size() == r0_len_before && opts.rounds >= 2 &&
+            !pending_neutral_kick.empty() && pending_neutral_kick.size() == P_best.size() &&
+            verify_program_exact(p, pending_neutral_kick)) {
+            u64 kh = hash_prog_vals(pending_neutral_kick);
+            if (visited_work_hashes.insert(kh).second) {
+                P_work = pending_neutral_kick;
+                cur_work_hash = kh;
+            }
+            pending_neutral_kick.clear();
+        }
     }
 
     // ========================================================================
     // Rounds 1..R: Alternating Joint fan=2..4 Cluster Ruin + Hub Injection AND
-    //              Targeted Locked-Cluster Massive-MITM / Heavy-Leaf Re-Sweep
+    //              Core-Cone Re-Sweep + Locked-Cluster Massive-MITM
     // ========================================================================
     const int num_rounds = std::max(0, opts.rounds);
     int last_imp_round = 0;
+    int last_kick_round = -1;
 
     for (int r = 1; r <= num_rounds; ++r) {
         auto now_r = std::chrono::steady_clock::now();
         if (now_r >= hard_deadline || P_best.size() <= 1) break;
-        if (r >= 3 && (r - last_imp_round) >= 2 &&
+        if (r >= 3 && (r - last_imp_round) >= 2 && (r - last_kick_round) >= 2 &&
             std::chrono::duration<double>(now_r - start_tp).count() >= 2.0) {
             break;
         }
@@ -7860,7 +9667,18 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
                 last_imp_round = r;
             }
         } else {
-            // Even Rounds: Locked-Target / Top-fan=2..4 Cluster with Massive R_2/R_3 MITM!
+            // Even Rounds: Re-run Core-Cone + Balanced (2+2) if P_work changed, then Locked-Cluster MITM!
+            if (cur_work_hash != last_core_work_hash && std::chrono::steady_clock::now() < hard_deadline) {
+                auto core_r_dl = std::min(hard_deadline,
+                                          std::chrono::steady_clock::now() + std::chrono::milliseconds(1500));
+                std::vector<Instr> new_kick;
+                if (run_core_1exit_and_bal_r2r2_pass(core_r_dl, new_kick)) {
+                    last_imp_round = r;
+                } else if (!new_kick.empty()) {
+                    pending_neutral_kick = std::move(new_kick);
+                }
+            }
+
             std::vector<DagNode> D_cur;
             DagInfo info;
             DagPressureProfile press;
@@ -7907,7 +9725,8 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
                                      std::min<size_t>(ws.plan.eff_r2_cap, 12000000ULL), 0,
                                      num_threads, ws, e1);
                 auto dl1 = std::min(hard_deadline, std::chrono::steady_clock::now() + std::chrono::milliseconds(450));
-                run_engine1_mitm(p, missing, e1_budgets, ws, e1, num_threads, 1, dl1, e1_topk);
+                run_engine1_mitm(p, missing, e1_budgets, ws, e1, num_threads, 1, dl1, e1_topk,
+                                 opts.enable_bal_r2r2);
             }
 
             std::vector<Engine2Cand> e2_best;
@@ -8006,7 +9825,20 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
             if (ok_rebuild) try_commit_dag(d_cand, any_r4 ? "r4_hit" : "cluster_fan2", true);
         }
 
-        if (P_best.size() < len_before) last_imp_round = r;
+        if (P_best.size() < len_before) {
+            last_imp_round = r;
+            pending_neutral_kick.clear();
+        } else if (r < num_rounds && num_rounds >= 2 &&
+                   !pending_neutral_kick.empty() && pending_neutral_kick.size() == P_best.size() &&
+                   verify_program_exact(p, pending_neutral_kick)) {
+            u64 kh = hash_prog_vals(pending_neutral_kick);
+            if (visited_work_hashes.insert(kh).second) {
+                P_work = pending_neutral_kick;
+                cur_work_hash = kh;
+                last_kick_round = r;
+            }
+            pending_neutral_kick.clear();
+        }
     }
 
     if (!verify_program_exact(p, P_best) || P_best.size() > input_prog.size()) {
@@ -8025,7 +9857,8 @@ static MmgbOutcome optimize_massive_mitm_gb(const Puzzle& p,
         std::cerr << "[massive_mitm_gb] " << p.id << ": " << out.old_len << " -> " << out.new_len
                   << " | wins(leaf_r3=" << out.win_leaf_r3 << ",r4=" << out.win_r4_hit
                   << ",fan2=" << out.win_cluster_fan2 << ",hub=" << out.win_hub_inject
-                  << ",ar=" << out.win_anchor_or_remat << ")"
+                  << ",ar=" << out.win_anchor_or_remat << ",core1=" << out.win_core_1exit
+                  << ",bal22=" << out.win_bal_r2r2 << ")"
                   << " | r3=" << out.max_r3_entries << " r4=" << out.max_r4_entries
                   << " | ram=" << out.peak_ram_mb << "MB | basins=" << out.archived_basins.size() << "\n";
     }
@@ -8245,6 +10078,10 @@ int main(int argc, char** argv) {
             opts.enable_r4 = false;
         } else if (arg == "--no-cluster-ruin") {
             opts.enable_cluster_ruin = false;
+        } else if (arg == "--no-core-1exit") {
+            opts.enable_core_1exit = false;
+        } else if (arg == "--no-bal-r2r2") {
+            opts.enable_bal_r2r2 = false;
         } else if (arg == "--no-engine1") {
             opts.enable_engine1 = false;
         } else if (arg == "--no-engine2") {
@@ -8347,6 +10184,8 @@ int main(int argc, char** argv) {
                           ",\"cluster_fan2\":" + std::to_string(res.win_cluster_fan2) +
                           ",\"hub_inject\":" + std::to_string(res.win_hub_inject) +
                           ",\"anchor_or_remat\":" + std::to_string(res.win_anchor_or_remat) +
+                          ",\"core_1exit\":" + std::to_string(res.win_core_1exit) +
+                          ",\"bal_r2r2\":" + std::to_string(res.win_bal_r2r2) +
                           "},\"r3_entries\":" + std::to_string(res.max_r3_entries) +
                           ",\"r4_entries\":" + std::to_string(res.max_r4_entries) +
                           ",\"e1_r3_entries\":" + std::to_string(res.max_e1_r3_entries) +

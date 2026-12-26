@@ -117,6 +117,8 @@ def optimize_programs(
     threads: int | None = None,
     no_r4: bool = False,
     no_cluster_ruin: bool = False,
+    no_core_1exit: bool = False,
+    no_bal_r2r2: bool = False,
     r2_massive_cap: int | None = None,
     r3_massive_cap: int | None = None,
     s_cap: int | None = None,
@@ -577,6 +579,10 @@ def optimize_programs(
             cmd.append("--no-r4")
         if no_cluster_ruin:
             cmd.append("--no-cluster-ruin")
+        if no_core_1exit:
+            cmd.append("--no-core-1exit")
+        if no_bal_r2r2:
+            cmd.append("--no-bal-r2r2")
         if export_basins is not None:
             exp_p = Path(export_basins)
             exp_p.parent.mkdir(parents=True, exist_ok=True)
@@ -702,6 +708,8 @@ def optimize_programs(
         "cluster_fan2": 0,
         "hub_inject": 0,
         "anchor_or_remat": 0,
+        "core_1exit": 0,
+        "bal_r2r2": 0,
     }
     max_peak_ram_mb = 0.0
     max_r3_entries = 0
@@ -874,6 +882,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--no-cluster-ruin",
         action="store_true",
         help="Ablation flag for massive_mitm_gb: disable joint fan=2..4 cluster ruin and hub injection.",
+    )
+    parser.add_argument(
+        "--no-core-1exit",
+        action="store_true",
+        help="Ablation flag for massive_mitm_gb: disable internal 1-exit shared-core cone MITM.",
+    )
+    parser.add_argument(
+        "--no-bal-r2r2",
+        action="store_true",
+        help="Ablation flag for massive_mitm_gb: disable balanced (2+2) R_2 op R_2 5-op MITM probe.",
     )
     parser.add_argument(
         "--r2-massive-cap",
@@ -1238,6 +1256,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         threads=args.threads,
         no_r4=args.no_r4,
         no_cluster_ruin=args.no_cluster_ruin,
+        no_core_1exit=args.no_core_1exit,
+        no_bal_r2r2=args.no_bal_r2r2,
         r2_massive_cap=eff_r2_massive_cap,
         r3_massive_cap=eff_r3_massive_cap,
         s_cap=eff_s_cap,
@@ -1338,6 +1358,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["r4_cap"] = eff_r4_cap
         params_dict["no_r4"] = bool(args.no_r4)
         params_dict["no_cluster_ruin"] = bool(args.no_cluster_ruin)
+        params_dict["no_core_1exit"] = bool(args.no_core_1exit)
+        params_dict["no_bal_r2r2"] = bool(args.no_bal_r2r2)
         if args.threads is not None:
             params_dict["threads"] = args.threads
         params_dict["seed"] = eff_seed

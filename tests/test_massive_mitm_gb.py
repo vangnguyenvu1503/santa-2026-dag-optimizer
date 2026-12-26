@@ -339,7 +339,7 @@ class TestJointFan2ClusterRuinProof:
         puzzle = _make_puzzle("mmgb_fan2_cluster", sv, (t1, t2), value_limit=vl)
         assert verify_program(puzzle, prog).valid
 
-        # Ablation: --no-cluster-ruin (with rounds=1 so only single-leaf Round 0 runs!)
+        # Ablation: --no-cluster-ruin (with rounds=1 & --no-core-1exit so only single-leaf Round 0 runs!)
         opt_no_cl = optimize_programs(
             [puzzle],
             [prog],
@@ -352,10 +352,11 @@ class TestJointFan2ClusterRuinProof:
             time_per_puzzle=5.0,
             seed=42,
             no_cluster_ruin=True,
+            no_core_1exit=True,
             stats_out={},
         )[0]
 
-        # Default: Joint fan=2 Cluster Ruin + Hub Injection enabled!
+        # Joint fan=2 Cluster Ruin + Hub Injection enabled (isolated from core_1exit)!
         stats_cl: dict = {}
         opt_cl = optimize_programs(
             [puzzle],
@@ -369,6 +370,7 @@ class TestJointFan2ClusterRuinProof:
             time_per_puzzle=5.0,
             seed=42,
             no_cluster_ruin=False,
+            no_core_1exit=True,
             stats_out=stats_cl,
         )[0]
 
@@ -572,7 +574,8 @@ class TestSchedulerV2BasinsReproAndCli:
         assert h0["params"]["r3_cap"] == 200000
         assert h0["params"]["r4_cap"] == 400000
         assert set(h0["mmgb_wins"].keys()) == {
-            "leaf_r3", "r4_hit", "cluster_fan2", "hub_inject", "anchor_or_remat"
+            "leaf_r3", "r4_hit", "cluster_fan2", "hub_inject", "anchor_or_remat",
+            "core_1exit", "bal_r2r2",
         }
         assert "peak_ram_mb" in h0 and h0["peak_ram_mb"] > 0.0
         assert "r3_entries" in h0 and "r4_entries" in h0 and "archived_basins" in h0
@@ -789,3 +792,233 @@ class TestSuperClusterV2Upgrades:
         assert len(opt_v2) <= 6, f"Expected common-quotient 2-op hub rebuild <= 6 ops, got {len(opt_v2)}: {opt_v2}"
         assert len(opt_v2) < len(opt_no_cl)
         assert (stats_v2["mmgb_wins"]["hub_inject"] + stats_v2["mmgb_wins"]["cluster_fan2"]) >= 1
+
+
+class TestMassiveMitmGbV3Upgrades:
+    """v3 proofs: Internal 1-Exit Core MITM (core_1exit), Balanced (2+2) bal_r2r2, Neutral Core-Swap Basin Export."""
+
+    def test_core_1exit_internal_cone_uses_post_u_non_descendant_cycle_free(self) -> None:
+        # Internal shared_core node u (NOT a target, reach == 3 >= 2, dom_gain >= 12):
+        #   - Built initially via a bloated binary chain BEFORE z_late in linear order.
+        #   - z_late = sv[6]*sv[7] + sv[5] is built AFTER u for an independent target T_other = z_late + sv[4],
+        #     so z_late is in V_non_desc(u) even though it appears AFTER u in linear order!
+        #   - u = ((sv[0]*sv[1]) + sv[2]) * z_late has an exact 3-op R_2 * V_non_desc(u) synthesis!
+        #   - Targets T1=u+sv[0], T2=u+sv[1], T3=u+sv[2] each have excl == 1, so leaf ruin cannot touch u!
+        sv = (131, 137, 139, 149, 257, 263, 269, 271)
+        z_late = sv[6] * sv[7] + sv[5]         # 73,162 (built AFTER u!)
+        t_other = z_late + sv[4]               # 73,419
+        r2_part = sv[0] * sv[1] + sv[2]        # 18,086 (2 ops in R_2)
+        u_val = r2_part * z_late               # 1,323,207,932 (31-bit internal shared_core!)
+        t1 = u_val + sv[0]
+        t2 = u_val + sv[1]
+        t3 = u_val + sv[2]
+        targets = (t_other, t1, t2, t3)
+        vl = max(targets) * 2 + 1000
+
+        # Build bloated binary chain for internal u FIRST (reg 40), then z_late & T_other AFTER u, then T1..T3!
+        prog: list[list[object]] = [["/", 0, 0, 47]]
+        _append_binary_chain(prog, u_val, reg_one=47, reg_acc=40)
+        prog.append(["*", 6, 7, 41])           # sv[6]*sv[7] (AFTER u!)
+        prog.append(["+", 41, 5, 41])          # z_late (AFTER u, NOT a descendant of u!)
+        prog.append(["+", 41, 4, 42])          # T_other
+        prog.append(["+", 40, 0, 43])          # T1 (excl == 1)
+        prog.append(["+", 40, 1, 44])          # T2 (excl == 1)
+        prog.append(["+", 40, 2, 45])          # T3 (excl == 1)
+        assert len(prog) >= 40
+
+        puzzle = _make_puzzle("mmgb_v3_core_1exit", sv, targets, value_limit=vl)
+        assert verify_program(puzzle, prog).valid
+
+        # Isolate core_1exit: disable engine2, cluster_ruin, beam, bal_r2r2
+        stats_core: dict = {}
+        opt_core = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=0,
+            r2_cap=200000,
+            r3_cap=200000,
+            r4_cap=200000,
+            max_ram_gb=1.0,
+            time_per_puzzle=6.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            no_core_1exit=False,
+            no_bal_r2r2=True,
+            extra_args=("--no-engine2", "--no-beam"),
+            stats_out=stats_core,
+        )[0]
+
+        stats_no_core: dict = {}
+        opt_no_core = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=0,
+            r2_cap=200000,
+            r3_cap=200000,
+            r4_cap=200000,
+            max_ram_gb=1.0,
+            time_per_puzzle=6.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            no_core_1exit=True,
+            no_bal_r2r2=True,
+            extra_args=("--no-engine2", "--no-beam"),
+            stats_out=stats_no_core,
+        )[0]
+
+        res_c = verify_program(puzzle, opt_core)
+        res_nc = verify_program(puzzle, opt_no_core)
+        assert res_c.valid, res_c.error
+        assert res_nc.valid, res_nc.error
+        assert stats_core["mmgb_wins"]["core_1exit"] >= 1, f"Expected core_1exit >= 1, got {stats_core}"
+        # Optimal DAG: z_late (2) + T_other (1) + r2_part (2) + u (1) + T1..T3 (3) = 9 ops!
+        assert len(opt_core) <= 10, f"Expected core_1exit splice <= 10 ops, got {len(opt_core)}: {opt_core}"
+        assert len(opt_core) <= len(opt_no_core) - 20
+
+    def test_balanced_2plus2_r2r2_5op_proof(self) -> None:
+        # Leaf target T = r2_a * r2_b where BOTH r2_a = 18,077 and r2_b = 67,843 are PRIME!
+        # Exact balanced (2+2) 5-op synthesis: ((sv0*sv1)+sv2) * ((sv4*sv5)+sv6).
+        # Not reachable in <= 4 ops because neither prime factor is in V or R_1!
+        sv = (131, 137, 130, 149, 257, 263, 252, 271)
+        r2_a = sv[0] * sv[1] + sv[2]   # 18,077 (prime, exact 2 ops in R_2)
+        r2_b = sv[4] * sv[5] + sv[6]   # 67,843 (prime, exact 2 ops in R_2)
+        t_bal = r2_a * r2_b            # 1,226,397,911 (31-bit semiprime, exact 5 ops!)
+        vl = t_bal * 2 + 1000
+
+        prog: list[list[object]] = [["/", 0, 0, 47]]
+        _append_binary_chain(prog, t_bal, reg_one=47, reg_acc=46)
+        assert len(prog) >= 35
+
+        puzzle = _make_puzzle("mmgb_v3_bal_r2r2", sv, (t_bal,), value_limit=vl)
+        assert verify_program(puzzle, prog).valid
+
+        stats_bal: dict = {}
+        opt_bal = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=0,
+            r2_cap=300000,
+            r3_cap=200000,
+            r4_cap=200000,
+            max_ram_gb=1.0,
+            time_per_puzzle=6.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            no_core_1exit=True,
+            no_bal_r2r2=False,
+            extra_args=("--no-engine2", "--no-beam"),
+            stats_out=stats_bal,
+        )[0]
+
+        stats_no_bal: dict = {}
+        opt_no_bal = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=0,
+            r2_cap=300000,
+            r3_cap=200000,
+            r4_cap=200000,
+            max_ram_gb=1.0,
+            time_per_puzzle=6.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            no_core_1exit=True,
+            no_bal_r2r2=True,
+            extra_args=("--no-engine2", "--no-beam"),
+            stats_out=stats_no_bal,
+        )[0]
+
+        res_b = verify_program(puzzle, opt_bal)
+        res_nb = verify_program(puzzle, opt_no_bal)
+        assert res_b.valid, res_b.error
+        assert res_nb.valid, res_nb.error
+        assert len(opt_bal) <= 5, f"Expected balanced (2+2) R_2*R_2 in <= 5 ops, got {len(opt_bal)}: {opt_bal}"
+        assert stats_bal["mmgb_wins"]["bal_r2r2"] >= 1, f"Expected bal_r2r2 >= 1, got {stats_bal}"
+        assert len(opt_bal) < len(opt_no_bal), (
+            f"Expected bal_r2r2 ({len(opt_bal)}) to strictly beat --no-bal-r2r2 ({len(opt_no_bal)})!"
+        )
+
+    def test_neutral_core_swap_basin_export_monotonicity_and_no_r4_ram_guard(self, tmp_path: Path) -> None:
+        # Internal shared_core node u = 2,497,657 (dom_gain == 4, reach == 2, NOT a target):
+        #   Chain A (initial, 4 ops): ((131*137)*139 + 1997) + 1027 -> intermediates {17947, 2494633, 2496630}
+        #   Chain B (neutral 4 ops):  ((149*151)*111 + 131) + 137   -> intermediates {22499, 2497389, 2497520}
+        # Both chains have identical length (delta == 0) and 3 completely distinct non-start values!
+        # Proves: neutral core-cone swap archived via --export-basins, strict monotonicity, and peak_ram < 1.5 GB!
+        sv = (131, 137, 139, 1997, 1027, 149, 151, 111)
+        u_a = ((sv[0] * sv[1]) * sv[2] + sv[3]) + sv[4]
+        u_b = ((sv[5] * sv[6]) * sv[7] + sv[0]) + sv[1]
+        assert u_a == u_b == 2_497_657
+        t1 = u_a + sv[3]
+        t2 = u_a + sv[4]
+        t3 = u_a + sv[5]
+        # Pad with 4 more simple independent targets so program length > 10 (doesn't skip_tiny!)
+        t4 = sv[0] * sv[6] + sv[2]
+        t5 = sv[1] * sv[5] + sv[7]
+        t6 = sv[2] * sv[7] + sv[0]
+        t7 = sv[3] * sv[6] + sv[4]
+        targets = (t1, t2, t3, t4, t5, t6, t7)
+        vl = max(targets) * 2 + 1000
+
+        prog: list[list[object]] = [
+            ["*", 0, 1, 20],      # 17947
+            ["*", 20, 2, 20],     # 2494633
+            ["+", 20, 3, 20],     # 2496630
+            ["+", 20, 4, 20],     # u = 2497657 (internal shared_core, dom_gain == 4, reach == 3)
+            ["+", 20, 3, 21],     # t1
+            ["+", 20, 4, 22],     # t2
+            ["+", 20, 5, 23],     # t3
+            ["*", 0, 6, 24],      # t4 part
+            ["+", 24, 2, 24],     # t4
+            ["*", 1, 5, 25],      # t5 part
+            ["+", 25, 7, 25],     # t5
+            ["*", 2, 7, 26],      # t6 part
+            ["+", 26, 0, 26],     # t6
+            ["*", 3, 6, 27],      # t7 part
+            ["+", 27, 4, 27],     # t7
+        ]
+        puzzle = _make_puzzle("mmgb_v3_neutral_core_basin", sv, targets, value_limit=vl)
+        assert verify_program(puzzle, prog).valid
+
+        basins_jsonl = tmp_path / "neutral_core_basins.jsonl"
+        stats: dict = {}
+        opt = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="massive_mitm_gb",
+            rounds=2,
+            r2_cap=300000,
+            r3_cap=300000,
+            r4_cap=300000,
+            max_ram_gb=1.5,
+            time_per_puzzle=6.0,
+            seed=42,
+            no_r4=True,
+            no_cluster_ruin=True,
+            extra_args=("--no-engine2", "--no-beam"),
+            export_basins=basins_jsonl,
+            stats_out=stats,
+        )[0]
+
+        res = verify_program(puzzle, opt)
+        assert res.valid, res.error
+        assert len(opt) <= len(prog), "Strict monotonicity violated!"
+        assert stats["peak_ram_mb"] < 1536.0, f"Peak RAM under --no-r4 exceeded 1.5 GB: {stats['peak_ram_mb']} MB"
+        assert stats["archived_basins"] >= 1, f"Expected >= 1 archived neutral core basin, got {stats}"
+        assert basins_jsonl.exists()
+
+        loaded = load_basins_archive_jsonl(basins_jsonl, {puzzle.id: puzzle})
+        assert puzzle.id in loaded and len(loaded[puzzle.id]) >= 1
+        for bp in loaded[puzzle.id]:
+            assert verify_program(puzzle, bp).valid
+        raw_recs = [json.loads(ln) for ln in basins_jsonl.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        assert any(b["tag"] in ("core_1exit", "bal_r2r2") for b in raw_recs[0]["basins"]), (
+            f"Expected core_1exit/bal_r2r2 archived basin, got {raw_recs[0]['basins']}"
+        )
