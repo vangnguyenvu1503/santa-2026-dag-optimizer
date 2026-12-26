@@ -76,6 +76,8 @@ ARBOR_BINARY_NAME = "arbor_opt.exe" if sys.platform == "win32" else "arbor_opt"
 ARBOR_BINARY_PATH = REPO_ROOT / "bin" / ARBOR_BINARY_NAME
 R1CONG_BINARY_NAME = "r1cong_opt.exe" if sys.platform == "win32" else "r1cong_opt"
 R1CONG_BINARY_PATH = REPO_ROOT / "bin" / R1CONG_BINARY_NAME
+CORE_REWIRE_BINARY_NAME = "core_rewire_opt.exe" if sys.platform == "win32" else "core_rewire_opt"
+CORE_REWIRE_BINARY_PATH = REPO_ROOT / "bin" / CORE_REWIRE_BINARY_NAME
 MSYS2_UCRT64_BIN = Path(r"C:\msys64\ucrt64\bin")
 
 
@@ -137,9 +139,9 @@ def optimize_programs(
     Every output program is verified with `src.verifier.verify_program` and only replaces
     the input program if it is valid AND strictly shorter (`new_len < old_len`).
     """
-    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "massive_mitm_gb", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong"):
+    if engine not in ("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "massive_mitm_gb", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong", "core_rewire"):
         raise ValueError(
-            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'massive_mitm_gb', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', or 'r1cong'."
+            f"Unsupported engine {engine!r}; expected 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'vdag_sa', 'vdag_sa_v2', 'vdag_sa_v3', 'vdag_sa_v4', 'vdag_sa_v5', 'massive_mitm', 'massive_mitm_gb', 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', 'r1cong', or 'core_rewire'."
         )
     if len(puzzles) != len(programs):
         raise ValueError(
@@ -169,12 +171,13 @@ def optimize_programs(
     is_backbone = engine == "backbone"
     is_arbor = engine == "arbor"
     is_r1cong = engine == "r1cong"
+    is_core_rewire = engine == "core_rewire"
     eff_rounds = (
         rounds
         if rounds is not None
         else (
             1
-            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
+            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong or is_core_rewire)
             else (
             3
             if is_ksum_mitm
@@ -204,7 +207,7 @@ def optimize_programs(
             if (is_bilin_mitm or is_chokepoint)
             else (
             14.0
-            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2)
+            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_core_rewire)
             else (
             14.0
             if is_ksum_mitm
@@ -288,17 +291,20 @@ def optimize_programs(
             else (
             240
             if is_chokepoint
-            else (160 if is_bilin_mitm else (600 if (is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5) else 250))
+            else (160 if (is_bilin_mitm or is_core_rewire) else (600 if (is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5) else 250))
             )
         )
     )
     eff_seed = (
         (42 if seed is None else seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong or is_core_rewire)
         else seed
     )
 
     default_bin = (
+        CORE_REWIRE_BINARY_PATH
+        if is_core_rewire
+        else (
         R1CONG_BINARY_PATH
         if is_r1cong
         else (
@@ -378,10 +384,14 @@ def optimize_programs(
         )
         )
         )
+        )
     )
     bin_path = Path(binary_path) if binary_path is not None else default_bin
     if not bin_path.exists():
         src_cpp = (
+            "src/cpp/core_rewire_opt.cpp"
+            if is_core_rewire
+            else (
             "src/cpp/r1cong_opt.cpp"
             if is_r1cong
             else (
@@ -466,6 +476,7 @@ def optimize_programs(
         )
         )
         )
+        )
         raise FileNotFoundError(
             f"C++ LNS optimizer binary not found at {bin_path}. "
             f"Compile {src_cpp} with g++ -std=c++17 -O3 -march=native -fopenmp."
@@ -485,7 +496,7 @@ def optimize_programs(
         lines.append(json.dumps(payload, separators=(",", ":")))
     stdin_text = "\n".join(lines) + "\n"
 
-    if is_r1cong or is_arbor or is_backbone or is_chokepoint or is_bilin_mitm:
+    if is_core_rewire or is_r1cong or is_arbor or is_backbone or is_chokepoint or is_bilin_mitm:
         cmd = [
             str(bin_path),
             "--sa-iters",
@@ -495,7 +506,7 @@ def optimize_programs(
             "--seed",
             str(eff_seed),
         ]
-        if (is_backbone or is_arbor or is_r1cong or is_chokepoint) and export_basins is not None:
+        if (is_core_rewire or is_backbone or is_arbor or is_r1cong or is_chokepoint) and export_basins is not None:
             exp_p = Path(export_basins)
             exp_p.parent.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--export-basins", str(exp_p)])
@@ -702,6 +713,12 @@ def optimize_programs(
         "defer": 0,
         "polish": 0,
     }
+    core_rewire_wins: dict[str, int] = {
+        "direct_annihilate": 0,
+        "cascade_collapse": 0,
+        "decongest_unlock": 0,
+        "ils_multihop": 0,
+    }
     mmgb_wins: dict[str, int] = {
         "leaf_r3": 0,
         "r4_hit": 0,
@@ -755,6 +772,10 @@ def optimize_programs(
             if isinstance(rwin, dict):
                 for rk in r1cong_wins:
                     r1cong_wins[rk] += int(rwin.get(rk, 0))
+            crwin = rec.get("core_rewire_wins")
+            if isinstance(crwin, dict):
+                for crk in core_rewire_wins:
+                    core_rewire_wins[crk] += int(crwin.get(crk, 0))
             mwin = rec.get("mmgb_wins")
             if isinstance(mwin, dict):
                 for mk in mmgb_wins:
@@ -772,6 +793,10 @@ def optimize_programs(
             stats_out["archived_basins"] = total_archived_basins
         if is_r1cong:
             stats_out["r1cong_wins"] = r1cong_wins
+            stats_out["anchor_wins"] = total_anchor_wins
+            stats_out["archived_basins"] = total_archived_basins
+        if is_core_rewire:
+            stats_out["core_rewire_wins"] = core_rewire_wins
             stats_out["anchor_wins"] = total_anchor_wins
             stats_out["archived_basins"] = total_archived_basins
         if is_deep_cong_v2 or is_chokepoint:
@@ -809,9 +834,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--engine",
-        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "massive_mitm_gb", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong"),
+        choices=("v1", "v2", "v3", "v4", "v5", "v6", "vdag_sa", "vdag_sa_v2", "vdag_sa_v3", "vdag_sa_v4", "vdag_sa_v5", "massive_mitm", "massive_mitm_gb", "ksum_mitm", "vhub_opt", "deep_cong", "deep_cong_v2", "bilin_mitm", "chokepoint", "backbone", "arbor", "r1cong", "core_rewire"),
         default="v2",
-        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'massive_mitm_gb' (GB-scale R3/R4 + fan=2..4 cluster ruin + dag_scheduler v2), 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', or 'r1cong'.",
+        help="Optimizer engine: 'v2' (default), 'v1', 'v3' (R3 MITM), 'v4' (LNS v4 Deep), 'v5' (LNS v5 ILS), 'v6' (LNS v6 Super), 'vdag_sa'..'vdag_sa_v5', 'massive_mitm', 'massive_mitm_gb' (GB-scale R3/R4 + fan=2..4 cluster ruin + dag_scheduler v2), 'ksum_mitm', 'vhub_opt', 'deep_cong', 'deep_cong_v2', 'bilin_mitm', 'chokepoint', 'backbone', 'arbor', 'r1cong', or 'core_rewire' (Internal Core Fanout Severing & Cascade Collapse).",
     )
     parser.add_argument(
         "--rounds",
@@ -982,7 +1007,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help=(
             "Optional JSONL output path for verified diverse near-best basins "
-            "(backbone/arbor/r1cong/massive_mitm_gb/deep_cong_v2/chokepoint engines; defaults to <run_dir>/basins_archive.jsonl)."
+            "(backbone/arbor/r1cong/massive_mitm_gb/deep_cong_v2/chokepoint/core_rewire engines; defaults to <run_dir>/basins_archive.jsonl)."
         ),
     )
     return parser
@@ -1051,12 +1076,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     is_backbone = args.engine == "backbone"
     is_arbor = args.engine == "arbor"
     is_r1cong = args.engine == "r1cong"
+    is_core_rewire = args.engine == "core_rewire"
     eff_rounds = (
         args.rounds
         if args.rounds is not None
         else (
             1
-            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
+            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong or is_core_rewire)
             else (
             3
             if is_ksum_mitm
@@ -1086,7 +1112,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if (is_bilin_mitm or is_chokepoint)
             else (
             14.0
-            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2)
+            if (is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_core_rewire)
             else (
             14.0
             if is_ksum_mitm
@@ -1170,18 +1196,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             else (
             240
             if is_chokepoint
-            else (160 if is_bilin_mitm else (600 if (is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5) else 250))
+            else (160 if (is_bilin_mitm or is_core_rewire) else (600 if (is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5) else 250))
             )
         )
     )
     eff_seed = (
         (42 if args.seed is None else args.seed)
-        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong)
+        if (is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong or is_core_rewire)
         else args.seed
     )
 
     timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    if is_r1cong:
+    if is_core_rewire:
+        run_id = f"{timestamp}_cpp_core_rewire"
+    elif is_r1cong:
         run_id = f"{timestamp}_cpp_r1cong"
     elif is_arbor:
         run_id = f"{timestamp}_cpp_arbor"
@@ -1233,7 +1261,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     selected_in_progs = [raw_input_sub[p.id] for p in selected]
     opt_extra_stats: dict[str, Any] = {}
     export_basins_path: Path | None = None
-    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb or is_deep_cong_v2 or is_chokepoint:
+    if is_backbone or is_arbor or is_r1cong or is_massive_mitm_gb or is_deep_cong_v2 or is_chokepoint or is_core_rewire:
         export_basins_path = (
             Path(args.export_basins)
             if args.export_basins
@@ -1341,7 +1369,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         "beam_w": eff_beam_w,
         "top_k": args.top_k,
     }
-    if is_r1cong or is_arbor or is_backbone or is_chokepoint or is_bilin_mitm or is_deep_cong_v2 or is_deep_cong:
+    if is_core_rewire or is_r1cong or is_arbor or is_backbone or is_chokepoint or is_bilin_mitm or is_deep_cong_v2 or is_deep_cong:
         params_dict["sa_iters"] = eff_sa_iters
         params_dict["seed"] = eff_seed
     elif is_vhub_opt:
@@ -1397,6 +1425,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         params_dict["pair_limit"] = eff_cluster_limit
 
     solver_name = (
+        "cpp_core_rewire"
+        if is_core_rewire
+        else (
         "cpp_r1cong"
         if is_r1cong
         else (
@@ -1476,6 +1507,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         )
         )
+        )
     )
 
     summary: dict[str, Any] = {
@@ -1503,7 +1535,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     }
     if is_v6 or is_vdag_sa or is_vdag_sa_v2 or is_vdag_sa_v3 or is_vdag_sa_v4 or is_vdag_sa_v5 or is_massive_mitm or is_massive_mitm_gb or is_ksum_mitm or is_vhub_opt or is_deep_cong or is_deep_cong_v2 or is_bilin_mitm or is_chokepoint or is_backbone or is_arbor or is_r1cong:
         summary["seed"] = eff_seed
-    if is_chokepoint or is_backbone or is_arbor or is_r1cong or is_deep_cong_v2:
+    if is_chokepoint or is_backbone or is_arbor or is_r1cong or is_deep_cong_v2 or is_core_rewire:
         summary["remat_wins"] = int(opt_extra_stats.get("remat_wins", 0))
     if is_massive_mitm_gb:
         summary["mmgb_wins"] = dict(opt_extra_stats.get("mmgb_wins", {}))
@@ -1528,6 +1560,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             summary["basins_archive"] = str(export_basins_path)
     if is_r1cong:
         summary["r1cong_wins"] = dict(opt_extra_stats.get("r1cong_wins", {}))
+        summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
+        summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
+        if export_basins_path is not None:
+            summary["basins_archive"] = str(export_basins_path)
+    if is_core_rewire:
+        summary["core_rewire_wins"] = dict(opt_extra_stats.get("core_rewire_wins", {}))
         summary["anchor_wins"] = int(opt_extra_stats.get("anchor_wins", 0))
         summary["archived_basins"] = int(opt_extra_stats.get("archived_basins", 0))
         if export_basins_path is not None:
@@ -1587,7 +1625,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         f"min={summary['min_instructions']}, max={report.max_instructions} ops, "
         f"max_bytes={report.max_bytes:,}, elapsed={elapsed_sec:.2f}s"
     )
-    if is_chokepoint or is_backbone or is_arbor or is_r1cong or is_deep_cong_v2:
+    if is_chokepoint or is_backbone or is_arbor or is_r1cong or is_deep_cong_v2 or is_core_rewire:
         print(f"Rematerialization wins: {summary['remat_wins']}")
     if is_backbone:
         print(
@@ -1614,6 +1652,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     if is_r1cong:
         print(
             f"R1Cong wins: {summary['r1cong_wins']} | "
+            f"Anchor wins: {summary['anchor_wins']} | "
+            f"Archived diverse basins: {summary['archived_basins']} "
+            f"({summary.get('basins_archive', '')})"
+        )
+    if is_core_rewire:
+        print(
+            f"CoreRewire wins: {summary['core_rewire_wins']} | "
             f"Anchor wins: {summary['anchor_wins']} | "
             f"Archived diverse basins: {summary['archived_basins']} "
             f"({summary.get('basins_archive', '')})"

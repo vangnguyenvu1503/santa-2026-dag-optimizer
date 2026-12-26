@@ -2150,6 +2150,8 @@ def discover_auto_basins(
         "basins_deep_cong_v2_*.jsonl",
         "*_cpp_chokepoint/basins_archive.jsonl",
         "basins_chokepoint_*.jsonl",
+        "*_cpp_core_rewire/basins_archive.jsonl",
+        "basins_core_rewire_*.jsonl",
     ):
         for p in runs_path.glob(pat):
             if p.is_file():
