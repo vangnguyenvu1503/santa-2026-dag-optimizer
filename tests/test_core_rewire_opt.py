@@ -517,6 +517,8 @@ class TestCliBasinsReproAndCompilerHygiene:
             "cascade_collapse",
             "decongest_unlock",
             "ils_multihop",
+            "peak_fold",
+            "rot_ils",
         }
         assert h["core_rewire_wins"]["direct_annihilate"] >= 1
         assert "remat_wins" in h
@@ -601,3 +603,276 @@ class TestCliBasinsReproAndCompilerHygiene:
         proc = subprocess.run(cmd, capture_output=True, text=True, env=env, timeout=120, check=False)
         assert proc.returncode == 0, f"Compile check failed:\n{proc.stderr}"
         assert proc.stderr.strip() == "", f"Expected 0 compiler warnings, got:\n{proc.stderr}"
+
+
+class TestCoreRewireV2Upgrades:
+    """v2 Proofs: Move 3B Associative Peak-Folding, Move 1B k >= 4 Chain Shortcuts,
+    Move 4B 2-Chain Rotation CSE + Rotation ILS, and Sign/Bounds Safety."""
+
+    def test_move3b_associative_peak_folding_unlocks_saturated_48reg_dag(
+        self, tmp_path: Path
+    ) -> None:
+        """Saturated 48-reg barrier DAG where:
+          - s0..s3 stay live past the barrier (4 regs),
+          - e1 = s0 + s1 and e2 = s2 + s3 are computed BEFORE peak_lo and used ONLY post-peak
+            inside u = e1 + z_end (od=1, !target) and w = u + e2 (target), holding 2 regs across peak,
+          - w_dead = s0 * s3 dies BEFORE peak_lo,
+          - 42 barrier nodes x_0..x_41 push peak_live to EXACTLY 48 (4 + 2 + 41 + 1 = 48),
+          - Post-peak target T_bad = z_end + w_dead is computed via a bloated binary chain.
+        With --no-peak-fold (and --no-remat --no-decongest --no-direct --no-cascade --no-ils),
+        peak_live stays locked at 48 and T_bad cannot collapse (0 ops saved).
+        With Move 3B enabled, folding (e1 + z_end) + e2 -> (e1 + e2) + z_end BEFORE peak_lo
+        drops peak_live from 48 -> 47 and unlocks collapsing T_bad (peak_fold >= 1, verifier pass)."""
+        s0, s1, s2, s3 = 101, 103, 107, 109
+        prog: list[list[object]] = []
+        vals: dict[int, int] = {0: s0, 1: s1, 2: s2, 3: s3}
+
+        # Steps 0..1: 2-op pre-barrier e1 = (s0 * s1) + s0 in reg 4 (straddles barrier until u)
+        prog.append(["*", 0, 1, 4])
+        vals[4] = s0 * s1
+        prog.append(["+", 4, 0, 4])
+        vals[4] = vals[4] + s0
+        # Steps 2..3: 2-op pre-barrier e2 = (s2 * s3) + s2 in reg 5 (straddles barrier until w)
+        prog.append(["*", 2, 3, 5])
+        vals[5] = s2 * s3
+        prog.append(["+", 5, 2, 5])
+        vals[5] = vals[5] + s2
+        # Step 4: 1-op pre-barrier value w_dead = s0 * s3 (dies BEFORE barrier at x_0!)
+        prog.append(["*", 0, 3, 6])
+        vals[6] = s0 * s3
+        w_dead_val = vals[6]
+        # Step 5: x_0 = w_dead + e1 in reg 6 (pins e1 BEFORE barrier and kills w_dead!)
+        prog.append(["+", 6, 4, 6])
+        vals[6] = vals[6] + vals[4]
+        # Step 6: x_1 = x_0 + e2 in reg 7 (pins e2 BEFORE barrier!)
+        prog.append(["+", 6, 5, 7])
+        vals[7] = vals[6] + vals[5]
+
+        # Steps 7..46: x_2..x_41 in regs 8..47
+        # At x_41 (reg 47): live set = {s0..s3 (4), e1 (1), e2 (1), x_0..x_40 (41)} + dst(47) = 48 regs!
+        for k in range(2, 42):
+            prev_r = 6 + (k - 1)
+            cur_r = 6 + k
+            add_r = k % 4
+            prog.append(["+", prev_r, add_r, cur_r])
+            vals[cur_r] = vals[prev_r] + vals[add_r]
+
+        # Reverse consumer chain: consume x_40..x_0 into reg 47
+        for k in range(40, -1, -1):
+            xr = 6 + k
+            prog.append(["+", 47, xr, 47])
+            vals[47] = vals[47] + vals[xr]
+
+        # Multiply by s0..s3 so all 4 inputs stay live past barrier
+        for r in range(4):
+            prog.append(["*", 47, r, 47])
+            vals[47] = vals[47] * vals[r]
+        z_end = vals[47]
+
+        # Post-barrier 2-op chain: u = e1 + z_end (reg 7, non-target, od=1), w = u + e2 (reg 8, target)
+        prog.append(["+", 4, 47, 7])
+        u_val = vals[4] + z_end
+        prog.append(["+", 7, 5, 8])
+        t_fold = u_val + vals[5]
+
+        # Post-barrier 1-op remat clone of w_dead = s0 * s3 (forced because peak_live == 48!),
+        # then T_bad = z_end + w_dead_val
+        prog.append(["*", 0, 3, 9])
+        prog.append(["+", 47, 9, 10])
+        t_bad = z_end + w_dead_val
+
+        puzzle = _make_puzzle(
+            "cr_m3b_peak_fold_48",
+            (s0, s1, s2, s3),
+            (z_end, t_fold, t_bad),
+            value_limit=max(t_fold, t_bad) + 100000,
+        )
+        in_res = verify_program(puzzle, prog)
+        assert in_res.valid, in_res.error
+        assert _measure_peak_live(puzzle, prog) == 48
+
+        # Ablation: with --no-peak-fold (and Move 1/2/3/4 + remat off), cannot unlock!
+        stats_off: dict[str, Any] = {}
+        out_off = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="core_rewire",
+            time_per_puzzle=3.0,
+            sa_iters=10,
+            seed=42,
+            no_peak_fold=True,
+            extra_args=["--no-remat", "--no-direct", "--no-cascade", "--no-decongest", "--no-ils"],
+            stats_out=stats_off,
+        )[0]
+        res_off = verify_program(puzzle, out_off)
+        assert res_off.valid, res_off.error
+        assert res_off.instruction_count == len(prog)
+        assert stats_off["core_rewire_wins"]["peak_fold"] == 0
+
+        # Active Move 3B: folds (e1 + e2) BEFORE peak_lo (peak 48 -> 47) and unlocks T_bad collapse!
+        basins_file = tmp_path / "peak_fold_basins.jsonl"
+        stats_on: dict[str, Any] = {}
+        out_on = optimize_programs(
+            [puzzle],
+            [prog],
+            engine="core_rewire",
+            time_per_puzzle=4.0,
+            sa_iters=10,
+            seed=42,
+            export_basins=basins_file,
+            extra_args=["--no-remat", "--no-direct", "--no-cascade", "--no-decongest", "--no-ils"],
+            stats_out=stats_on,
+        )[0]
+        res_on = verify_program(puzzle, out_on)
+        assert res_on.valid, res_on.error
+        assert res_on.instruction_count < len(prog), (
+            f"Expected Peak-Folding unlock drop from {len(prog)}, got {res_on.instruction_count}"
+        )
+        assert stats_on["core_rewire_wins"]["peak_fold"] >= 1
+        assert basins_file.exists()
+
+    def test_move1b_flattened_k4_chain_shortcut_addsub_and_mul(self) -> None:
+        """Flattened k >= 4 multi-term +/- and * chains where a non-adjacent pair exists in
+        V_non_desc(w) yield strict -1 op reduction and pass src/verifier.py."""
+        # Case A: 4-term +/- chain: ((101 + 107) - 43) + 131 = 296, with non-adjacent y = 101 + 131 = 232!
+        sv_add = (101, 107, 43, 131, 211)
+        prog_add = [
+            ["+", 0, 3, 5],   # y = 232
+            ["*", 5, 4, 6],   # T_y = 48952
+            ["+", 0, 1, 7],   # u1 = 208 (od=1, !target)
+            ["-", 7, 2, 8],   # u2 = 165 (od=1, !target)
+            ["+", 8, 3, 9],   # w = 296 (T_w)
+        ]
+        puz_add = _make_puzzle("cr_m1b_k4_addsub", sv_add, (48952, 296), 100000)
+        assert verify_program(puz_add, prog_add).valid
+
+        stats_add: dict[str, Any] = {}
+        out_add = optimize_programs(
+            [puz_add],
+            [prog_add],
+            engine="core_rewire",
+            time_per_puzzle=2.0,
+            sa_iters=5,
+            seed=42,
+            no_peak_fold=True,
+            extra_args=["--no-cascade", "--no-decongest", "--no-ils"],
+            stats_out=stats_add,
+        )[0]
+        res_add = verify_program(puz_add, out_add)
+        assert res_add.valid, res_add.error
+        assert res_add.instruction_count <= len(prog_add) - 1, (
+            f"Expected k=4 +/- shortcut from {len(prog_add)}, got {res_add.instruction_count}"
+        )
+        assert stats_add["core_rewire_wins"]["direct_annihilate"] >= 1
+
+        # Case B: 4-term * chain: ((11 * 13) * 17) * 19 = 46189, with non-adjacent y = 11 * 19 = 209!
+        sv_mul = (11, 13, 17, 19, 23)
+        prog_mul = [
+            ["*", 0, 3, 5],   # y = 209
+            ["*", 5, 4, 6],   # T_y = 4807
+            ["*", 0, 1, 7],   # u1 = 143 (od=1, !target)
+            ["*", 7, 2, 8],   # u2 = 2431 (od=1, !target)
+            ["*", 8, 3, 9],   # w = 46189 (T_w)
+        ]
+        puz_mul = _make_puzzle("cr_m1b_k4_mul", sv_mul, (4807, 46189), 100000)
+        assert verify_program(puz_mul, prog_mul).valid
+
+        stats_mul: dict[str, Any] = {}
+        out_mul = optimize_programs(
+            [puz_mul],
+            [prog_mul],
+            engine="core_rewire",
+            time_per_puzzle=2.0,
+            sa_iters=5,
+            seed=42,
+            no_peak_fold=True,
+            extra_args=["--no-cascade", "--no-decongest", "--no-ils"],
+            stats_out=stats_mul,
+        )[0]
+        res_mul = verify_program(puz_mul, out_mul)
+        assert res_mul.valid, res_mul.error
+        assert res_mul.instruction_count <= len(prog_mul) - 1, (
+            f"Expected k=4 * shortcut from {len(prog_mul)}, got {res_mul.instruction_count}"
+        )
+        assert stats_mul["core_rewire_wins"]["direct_annihilate"] >= 1
+
+    def test_move4b_two_chain_rot_cse_and_sign_bounds_safety(self) -> None:
+        """Move 4B 2-Chain Rotation CSE finds brand-new shared z = 101 + 173 = 274 across two
+        disjoint chains for an instant -1 op win (rot_ils >= 1; fails with --no-rot-ils),
+        and adversarial tight-value_limit / mixed sign / non-exact-div chains remain 100% valid."""
+        # Part A: 2-Chain Rotation CSE
+        sv = (101, 109, 137, 151, 173)
+        prog = [
+            ["+", 0, 1, 5],  # u1 = 210
+            ["+", 5, 4, 6],  # w1 = 383 (T1)
+            ["+", 0, 2, 7],  # u2 = 238
+            ["+", 7, 4, 8],  # w2 = 411 (T2)
+        ]
+        puz = _make_puzzle("cr_m4b_2chain_cse", sv, (383, 411), 10000)
+        assert verify_program(puz, prog).valid
+
+        stats_off: dict[str, Any] = {}
+        out_off = optimize_programs(
+            [puz],
+            [prog],
+            engine="core_rewire",
+            time_per_puzzle=2.0,
+            sa_iters=20,
+            seed=42,
+            no_peak_fold=True,
+            no_rot_ils=True,
+            extra_args=["--no-direct", "--no-cascade", "--no-decongest"],
+            stats_out=stats_off,
+        )[0]
+        assert verify_program(puz, out_off).valid
+        assert len(out_off) == len(prog)
+        assert stats_off["core_rewire_wins"]["rot_ils"] == 0
+
+        stats_on: dict[str, Any] = {}
+        out_on = optimize_programs(
+            [puz],
+            [prog],
+            engine="core_rewire",
+            time_per_puzzle=2.0,
+            sa_iters=20,
+            seed=42,
+            no_peak_fold=True,
+            extra_args=["--no-direct", "--no-cascade", "--no-decongest"],
+            stats_out=stats_on,
+        )[0]
+        res_on = verify_program(puz, out_on)
+        assert res_on.valid, res_on.error
+        assert res_on.instruction_count <= 3, f"Expected 2-chain CSE drop 4 -> 3, got {res_on.instruction_count}"
+        assert stats_on["core_rewire_wins"]["rot_ils"] >= 1
+
+        # Part B: Sign, Zero, Overflow & Non-Exact Division Safety under tight value_limit!
+        # Chains where naive rotations would produce 0, negative, > value_limit, or non-exact /:
+        #   - (60 - 15) - 15 = 30 (naive 15 - 15 = 0!)
+        #   - 120 - (60 - 15) = 75 (sign-flipped!)
+        #   - (14 * 15) / 6 = 35 (neither 14 % 6 == 0 nor 15 % 6 == 0! Only (14*15)=210 <= 240 works!)
+        #   - (120 / 6) * 12 = 240 (120 * 12 = 1440 > vl=240, but (12 / 6) * 120 = 240 IS valid!)
+        sv_safe = (6, 12, 14, 15, 60, 120)
+        prog_safe = [
+            ["-", 4, 3, 6],   # 60 - 15 = 45
+            ["-", 6, 3, 7],   # 45 - 15 = 30 (T1)
+            ["-", 4, 3, 8],   # 60 - 15 = 45
+            ["-", 5, 8, 9],   # 120 - 45 = 75 (T2)
+            ["*", 2, 3, 10],  # 14 * 15 = 210
+            ["/", 10, 0, 11], # 210 / 6 = 35 (T3)
+            ["/", 5, 0, 12],  # 120 / 6 = 20
+            ["*", 12, 1, 13], # 20 * 12 = 240 (T4, right at value_limit!)
+        ]
+        puz_safe = _make_puzzle("cr_m4b_sign_bounds_safe", sv_safe, (30, 75, 35, 240), 240)
+        assert verify_program(puz_safe, prog_safe).valid
+
+        out_safe = optimize_programs(
+            [puz_safe],
+            [prog_safe],
+            engine="core_rewire",
+            time_per_puzzle=2.0,
+            sa_iters=40,
+            seed=42,
+        )[0]
+        res_safe = verify_program(puz_safe, out_safe)
+        assert res_safe.valid, f"Sign/bounds violation slipped through: {res_safe.error}"
+        assert res_safe.instruction_count <= len(prog_safe)

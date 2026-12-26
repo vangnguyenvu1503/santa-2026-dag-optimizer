@@ -121,6 +121,8 @@ def optimize_programs(
     no_cluster_ruin: bool = False,
     no_core_1exit: bool = False,
     no_bal_r2r2: bool = False,
+    no_peak_fold: bool = False,
+    no_rot_ils: bool = False,
     r2_massive_cap: int | None = None,
     r3_massive_cap: int | None = None,
     s_cap: int | None = None,
@@ -510,6 +512,11 @@ def optimize_programs(
             exp_p = Path(export_basins)
             exp_p.parent.mkdir(parents=True, exist_ok=True)
             cmd.extend(["--export-basins", str(exp_p)])
+        if is_core_rewire:
+            if no_peak_fold:
+                cmd.append("--no-peak-fold")
+            if no_rot_ils:
+                cmd.append("--no-rot-ils")
     elif is_deep_cong_v2:
         cmd = [
             str(bin_path),
@@ -718,6 +725,8 @@ def optimize_programs(
         "cascade_collapse": 0,
         "decongest_unlock": 0,
         "ils_multihop": 0,
+        "peak_fold": 0,
+        "rot_ils": 0,
     }
     mmgb_wins: dict[str, int] = {
         "leaf_r3": 0,
@@ -917,6 +926,16 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--no-bal-r2r2",
         action="store_true",
         help="Ablation flag for massive_mitm_gb: disable balanced (2+2) R_2 op R_2 5-op MITM probe.",
+    )
+    parser.add_argument(
+        "--no-peak-fold",
+        action="store_true",
+        help="Ablation flag for core_rewire: disable Move 3B associative peak-folding de-congestion.",
+    )
+    parser.add_argument(
+        "--no-rot-ils",
+        action="store_true",
+        help="Ablation flag for core_rewire: disable Move 4B associative new-value rotation ILS and 2-chain CSE.",
     )
     parser.add_argument(
         "--r2-massive-cap",
@@ -1286,6 +1305,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_cluster_ruin=args.no_cluster_ruin,
         no_core_1exit=args.no_core_1exit,
         no_bal_r2r2=args.no_bal_r2r2,
+        no_peak_fold=args.no_peak_fold,
+        no_rot_ils=args.no_rot_ils,
         r2_massive_cap=eff_r2_massive_cap,
         r3_massive_cap=eff_r3_massive_cap,
         s_cap=eff_s_cap,
