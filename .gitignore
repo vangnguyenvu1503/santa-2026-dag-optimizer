@@ -22,3 +22,18 @@ submissions/
 
 # Compiled solver binaries
 bin/
+
+# Build artifacts & compiled binaries
+bin/*.exe
+*.o
+*.obj
+
+# Experiment runs, temporary scripts & heavy basin archives
+runs/
+!runs/.gitkeep
+
+# Local Python / IDE caches
+.venv/
+__pycache__/
+.pytest_cache/
+.vscode/

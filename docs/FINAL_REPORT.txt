@@ -1,0 +1,4 @@
+Final Verified Total Instructions : 142,202 (1,000 puzzles)
+Reduction from Initial Baseline   : -3,210 ops (145,412 -> 142,202, -2.21%)
+Mean / Median / Min / Max ops     : 142.20 / 131 / 2 / 304
+Final Kaggle LB Submission Ref    : 60506514 (COMPLETE, publicScore=142202)
